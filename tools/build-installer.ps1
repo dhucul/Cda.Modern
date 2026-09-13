@@ -25,13 +25,16 @@ $publishDir = Join-Path $installDir 'publish-x64'
 $outputDir  = Join-Path $installDir 'Output'
 
 $isccCandidates = @(
+    (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 7\ISCC.exe'),
+    'C:\Program Files\Inno Setup 7\ISCC.exe',
+    'C:\Program Files (x86)\Inno Setup 7\ISCC.exe',
     (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
     'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
     'C:\Program Files\Inno Setup 6\ISCC.exe'
 )
 $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $iscc) {
-    throw 'ISCC.exe (Inno Setup 6) not found. Install it: winget install --id JRSoftware.InnoSetup -e'
+    throw 'ISCC.exe (Inno Setup 6 or 7) not found. Install it: winget install --id JRSoftware.InnoSetup -e'
 }
 
 # A clean publish prevents stale runtime/package assemblies from surviving from
