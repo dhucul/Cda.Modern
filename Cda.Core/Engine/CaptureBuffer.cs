@@ -4,30 +4,19 @@ using System.Buffers.Binary;
 namespace Cda.Core.Engine
 {
     /// <summary>
-    /// In-target lock-free ring of fixed-size call records, plus a small control
-    /// block, allocated in the target's address space.
-    ///
-    /// Each hooked thread claims a slot by atomically incrementing a sequence
-    /// counter (<c>lock xadd</c> on <c>claimSeq</c>). The slot index is
-    /// <c>seq &amp; (slotCount-1)</c> and the byte offset is
-    /// <c>index * recordSize</c>. Because <c>slotCount</c> is a power of two the
-    /// index is always in range, so the stub never writes out of bounds and needs
-    /// no bounds branch — if the writer laps the reader the oldest slot is simply
-    /// overwritten, but the ring is sized so that does not happen between polls.
-    ///
-    /// Each slot ends with a sequence/complement commit footer written after its
-    /// payload. The host remembers the last sequence number it drained and copies
-    /// only the contiguous committed records since then (handling wrap-around), so
-    /// a claim that is still being written remains pending for the next poll. This
-    /// replaces the earlier
-    /// drain-then-reset buffer, which lost the tail of every batch and corrupted
-    /// once the cursor ran past the end.
-    ///
-    /// Control block (16 bytes, little-endian):
-    ///   u32 magic ('CDAR'), u32 slotCount, u32 claimSeq, u32 recordSize.
+    /// A bounded ring in target memory. A nonblocking publisher gate serializes
+    /// payload writes: a contending thread counts a drop and immediately continues
+    /// the original function. Thus an older paused publisher cannot overwrite a
+    /// newer record after wraparound. The host validates commit footers twice.
+    /// The 32-byte control block holds magic, slot count, claim sequence, stride,
+    /// writer gate, contention drops, admission enabled, and a reserved word.
     /// </summary>
     public sealed class CaptureBuffer
     {
+        public const int WriterGateOffset = 16;
+        public const int ContentionDropsOffset = 20;
+        public const int EnabledOffset = 24;
+        public const int ControlBytes = 32;
         public const uint Magic = 0x52414443; // 'C''D''A''R' little-endian
 
         public ulong ControlAddress { get; private set; }
@@ -68,17 +57,32 @@ namespace Cda.Core.Engine
             {
                 SlotCount = slots,
                 RecordSize = recordSize,
-                ControlAddress = mem.Allocate(16, executable: false),
+                ControlAddress = mem.Allocate(ControlBytes, executable: false),
                 DataAddress = mem.Allocate((int)bytes, executable: false),
             };
 
-            Span<byte> hdr = stackalloc byte[16];
+            Span<byte> hdr = stackalloc byte[ControlBytes];
+            hdr.Clear();
             BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(0), Magic);
             BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(4), (uint)slots);
             BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(8), 0);                 // claimSeq
             BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(12), (uint)recordSize);
+            BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(EnabledOffset), 1);
             mem.Write(buf.ControlAddress, hdr);
             return buf;
+        }
+
+        public void Disable(ICodeMemory mem) => mem.Write(ControlAddress + EnabledOffset, BitConverter.GetBytes(0u));
+
+        public uint ReadContentionDrops(ICodeMemory mem) => ReadControlWord(mem, ContentionDropsOffset);
+        public bool HasActiveWriter(ICodeMemory mem) => ReadControlWord(mem, WriterGateOffset) != 0;
+
+        private uint ReadControlWord(ICodeMemory mem, int offset)
+        {
+            Span<byte> word = stackalloc byte[4];
+            if (mem.Read(ControlAddress + (uint)offset, word) != 4)
+                throw new InvalidOperationException("Cannot read capture publisher state.");
+            return BinaryPrimitives.ReadUInt32LittleEndian(word);
         }
 
         /// <summary>The monotonically increasing count of slots ever claimed.</summary>

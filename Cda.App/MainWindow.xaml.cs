@@ -35,6 +35,8 @@ namespace Cda.App
         private ulong _selectedFunctionAddr;
         private int _maxCursorSeen;  // diagnostic: high-water mark of in-target buffer writes
         private bool _captureBursting; // true while polls are draining a heavy startup flood
+        private ulong? _traceTimestampOrigin;
+        private int _refocusRequest;
         private bool _polling;         // true while a background Poll() is in flight (re-entrancy guard)
         private TaskCompletionSource<bool>? _pollCompletion; // lets shutdown wait without closing handles under Poll()
         private CaptureSession? _stoppingCapture; // explicit Stop waiting for an in-flight poll to yield
@@ -541,6 +543,7 @@ namespace Cda.App
             // and stop the hex view from reading a process we're about to drop.
             _session?.Dispose();
             _session = null;
+            ResetTargetRecords();
             Hex.SetSource(null);
             Disasm.SetSource(null);
             SetCallersTarget(0);
@@ -1176,7 +1179,7 @@ namespace Cda.App
                 // Bitness matches. Now tear down any prior capture (synchronously, right
                 // before the swap — no window for the old poll to hit a new session) and
                 // adopt the fresh live session.
-                StopCapture();
+                if (!await StopCaptureQuietly()) { session.Dispose(); return; }
                 targetGeneration = unchecked(++_targetGeneration);
                 BeginTargetBusyCursor(targetGeneration);
                 _session?.Dispose();
@@ -1272,7 +1275,7 @@ namespace Cda.App
 
                 // Tear down any prior capture and set up the live managed view. This is a
                 // live trace, not the static managed file view, so clear that.
-                StopCapture();
+                if (!await StopCaptureQuietly() || !ReferenceEquals(_session, managedSession)) return;
                 targetGeneration = unchecked(++_targetGeneration);
                 BeginTargetBusyCursor(targetGeneration);
                 SetManaged(null);
@@ -1523,7 +1526,9 @@ namespace Cda.App
                 StatusText.Text = "That entry isn't in the live module — can't refocus on it.";
                 return;
             }
-            if (!await StopCaptureQuietly()) return;
+            int request = ++_refocusRequest;
+            var session = _session;
+            if (!await StopCaptureQuietly() || request != _refocusRequest || !ReferenceEquals(_session, session)) return;
             if (_capture != null) return;
             _diag.Add($"refocus live trace on {DescribeAddr(address)}");
             StartCaptureOn(new List<ulong> { address }, DescribeAddr(address), preserveLog: true);
@@ -1554,41 +1559,54 @@ namespace Cda.App
         // the recording into the view — used when switching to another function.
         private async Task<bool> StopCaptureQuietly()
         {
-            RetryFailedCaptureCleanup();
-            if (_cleanupRetries.Count > 0)
-            {
-                StatusText.Text =
-                    "Previous capture cleanup is still incomplete; no new mode was started.";
-                return false;
-            }
-            unchecked { _targetGeneration++; }
+            int request = unchecked(++_targetGeneration);
             CancelTargetBusyCursor();
             _startupActive = false;
             StopDebugWatch();
             StopManagedRescan();
+            StopHwbp();
+            StopDllCapture();
+            StopApiLaunch();
+            StopChildFollow();
             if (_captureBursting) { _captureBursting = false; System.Windows.Input.Mouse.OverrideCursor = null; }
             if (_pollTimer != null) { _pollTimer.Stop(); _pollTimer.Tick -= OnPollTick; _pollTimer = null; }
             var cap = _capture;
             _capture = null;
-            // If a background poll is in flight, its continuation disposes cap (it
-            // sees _capture != cap); closing the handle here would pull it out from
-            // under an in-progress ReadProcessMemory.
-            if (cap != null && !_polling)
+            if (cap != null)
             {
-                try { cap.Dispose(); }
-                catch (Exception ex) { RetainFailedCleanup(cap, ex); }
+                if (_polling) _stoppingCapture = cap;
+                else
+                {
+                    _traceTimestampOrigin = cap.TimestampOrigin;
+                    DisposeCapture(cap);
+                }
             }
-            else if (cap != null)
-            {
-                _stoppingCapture = cap;
-                _stoppingCaptureWasDialog = false;
-                _discardStoppingTail = true;
-                Task? pending = _pollCompletion?.Task;
-                if (pending != null) await pending;
-            }
+            // An explicit Stop may already own the outstanding poll. Do not replace
+            // its views or handles until that owner has completed its finalization.
+            if (_stoppingCapture != null) _discardStoppingTail = true;
+            if (_polling && _pollCompletion != null) await _pollCompletion.Task;
+            if (request != _targetGeneration) return false;
+            RetryFailedCaptureCleanup();
             DisposeAttachPt();
             UpdateClearCallsState();
-            return _cleanupRetries.Count == 0;
+            bool clean = _cleanupRetries.Count == 0 && !ThreadSuspender.HasPendingResumes && !CaptureSession.HasFailedCleanup;
+            if (!clean) StatusText.Text = "Previous capture cleanup is incomplete; retry Stop before changing target.";
+            return clean;
+        }
+
+        private bool CaptureTransitionPending => _polling || _stoppingCapture != null ||
+            _cleanupRetries.Count != 0 || ThreadSuspender.HasPendingResumes || CaptureSession.HasFailedCleanup;
+
+        private void ResetTargetRecords()
+        {
+            _traceTimestampOrigin = null;
+            _captured.Clear();
+            CallList.Clear();
+            CallList.SetNameResolver(ResolveCalleeName);
+            ClearCallerGraph();
+            ClearDialogState();
+            DialogList.Clear();
+            CallStack.Clear();
         }
 
         // --- attach to a live process (read-only discovery) ------------------
@@ -1631,10 +1649,12 @@ namespace Cda.App
 
                 _session?.Dispose();
                 _session = session;
+                ResetTargetRecords();
                 _currentPe = null;
                 _is64 = session.Is64Bit;
                 _moduleMap = session.Modules;
                 _selectedFunctionAddr = 0;
+                CallList.Configure(_moduleMap);
 
                 var data = session.Dataset;
                 _liveDataset = data;
@@ -1712,7 +1732,14 @@ namespace Cda.App
             StopApiLaunch();
             StopChildFollow();
             int targetGeneration = unchecked(++_targetGeneration);
-            _captured.Clear();
+            _session?.Dispose();
+            _session = null;
+            _chainResolver = null;
+            _chainResolverSession = null;
+            _currentPe = null;
+            Hex.SetSource(null);
+            Disasm.SetSource(null);
+            ResetTargetRecords();
             ResetRunawayTracking();
             ClearStringsTab(); // armed once the target is running (deferred until the tab is opened)
             _maxCursorSeen = 0;
@@ -1868,7 +1895,7 @@ namespace Cda.App
                         // During an auto-bisection search, arm ONLY the current test
                         // subset so we can tell whether it contains the culprit.
                         if (_bisectArmOnly != null)
-                            candidates = candidates.FindAll(a => _bisectArmOnly.Contains(a));
+                            candidates = candidates.FindAll(a => _bisectArmOnly.Contains(a - imageBase));
 
                         _diag.Add(_bisectArmOnly != null
                             ? $"bisection test: arming {Math.Min(candidates.Count, StartupTraceFunctions)} suspect hook(s) (hidden)…"
@@ -1944,14 +1971,14 @@ namespace Cda.App
                                 if (gen == _startupGeneration &&
                                     targetGeneration == _targetGeneration &&
                                     ReferenceEquals(_debugWatch, crashWatch))
-                                    OnStartupCrashWatchLog(s);
+                                    OnStartupCrashWatchLog(s, crashWatch, targetGeneration);
                             };
                             crashWatch.Crash += c =>
                             {
                                 if (gen == _startupGeneration &&
                                     targetGeneration == _targetGeneration &&
                                     ReferenceEquals(_debugWatch, crashWatch))
-                                    OnStartupCrash(c);
+                                    OnStartupCrash(c, crashWatch, targetGeneration);
                             };
                             crashWatch.Start();
                             bool attached = await Task.Run(() => crashWatch.WaitUntilAttached(3000));
@@ -1969,7 +1996,7 @@ namespace Cda.App
 
                             armed = true;
                         }
-                        else { _capture?.Dispose(); _capture = null; }
+                        else { DisposeCapture(_capture); _capture = null; }
                     }
                 }
                 catch (Exception ex)
@@ -1982,7 +2009,7 @@ namespace Cda.App
                         _pollTimer.Tick -= OnPollTick;
                         _pollTimer = null;
                     }
-                    _capture?.Dispose();
+                    DisposeCapture(_capture);
                     _capture = null;
                 }
             }
@@ -2154,20 +2181,24 @@ namespace Cda.App
         }
 
         // The crash watch's own log lines (attach failures, etc.) — marshal to the UI.
-        private void OnStartupCrashWatchLog(string s) =>
-            Dispatcher.BeginInvoke(new Action(() => _diag.Add(s)));
+        private void OnStartupCrashWatchLog(string s, DebugCrashWatch worker, int generation) =>
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (generation == _targetGeneration && ReferenceEquals(_debugWatch, worker)) _diag.Add(s);
+            }));
 
         // A fault the side debugger caught in the startup-traced target. Raised on the
         // watch thread while the target is frozen at the fault; marshal to the UI to
         // report it and, when it can be pinned to a hook, AUTO-ADD that hook's RVA to
         // the skip-list so the next launch traces past it. It does NOT relaunch — the
         // exclusion list builds itself, you decide when to launch again.
-        private void OnStartupCrash(DebugCrashWatch.CrashInfo info)
+        private void OnStartupCrash(DebugCrashWatch.CrashInfo info, DebugCrashWatch worker, int generation)
         {
             try
             {
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
+                    if (generation != _targetGeneration || !ReferenceEquals(_debugWatch, worker)) return;
                     _diag.Add(info.Line);
                     _faultSeenThisAttempt = true;
 
@@ -2270,7 +2301,7 @@ namespace Cda.App
         private void BeginBisection(List<ulong> armedPool)
         {
             _bisecting = true;
-            _bisectPool = armedPool.ToArray();   // candidate-install order, deterministic across relaunches
+            _bisectPool = armedPool.ConvertAll(a => a - _startupImageBase).ToArray();   // candidate-install order, deterministic across relaunches
             _bisectLo = 0;
             _bisectHi = _bisectPool.Length;       // arming [lo,hi) (all) is known to crash
             int levels = (int)Math.Ceiling(Math.Log2(Math.Max(2, _bisectPool.Length)));
@@ -2295,12 +2326,13 @@ namespace Cda.App
 
             if (_bisectHi - _bisectLo <= 1)
             {
-                ulong found = _bisectPool[_bisectLo];
+                ulong foundRva = _bisectPool[_bisectLo];
+                ulong found = _startupImageBase + foundRva;
                 _bisecting = false; _bisectArmOnly = null;
                 string nm = _fnNames.TryGetValue(found, out var n) ? n : DescribeAddr(found);
                 if (_startupImageBase != 0)
                 {
-                    ulong rva = found - _startupImageBase;
+                    ulong rva = foundRva;
                     string? wrote = AppendToSkipList(rva, nm);
                     Diag(wrote != null
                         ? $"auto-bisection isolated the crash to hooked {nm} (+0x{rva:X}) — ADDED to the skip-list ({wrote}). Launch & capture again to trace past it."
@@ -2444,7 +2476,7 @@ namespace Cda.App
             {
                 if (targetGeneration != _targetGeneration || !ReferenceEquals(_dllCapture, worker))
                 {
-                    h.Session.Dispose();
+                    DisposeCapture(h.Session);
                     return;
                 }
                 OnDllHooked(h, worker, targetGeneration);
@@ -2459,14 +2491,14 @@ namespace Cda.App
         {
             if (targetGeneration != _targetGeneration || !ReferenceEquals(_dllCapture, worker))
             {
-                h.Session.Dispose();
+                DisposeCapture(h.Session);
                 return;
             }
 
             if (h.Instrumented <= 0)
             {
                 Diag($"{h.Module.Name} loaded but no functions could be hooked ({h.FirstError ?? "no candidate"}).");
-                h.Session.Dispose();
+                DisposeCapture(h.Session);
                 StopDllCapture();
                 return;
             }
@@ -2479,8 +2511,7 @@ namespace Cda.App
             }
             if (_capture != null && !ReferenceEquals(_capture, h.Session))
             {
-                try { _capture.Dispose(); }
-                catch (Exception ex) { RetainFailedCleanup(_capture, ex); }
+                DisposeCapture(_capture);
             }
             _capture = h.Session;
             _is64 = h.Is64Bit;
@@ -3152,7 +3183,7 @@ namespace Cda.App
                 StatusText.Text = "Attach to a process first (Attach to process…), then start capture.";
                 return;
             }
-            if (_capture != null) { StatusText.Text = "Capture already running — stop it first."; return; }
+            if (CaptureTransitionPending || _capture != null) { StatusText.Text = "Capture already running — stop it first."; return; }
 
             // A 32-bit host cannot write code a 64-bit target will run. (An x64
             // host can instrument both x64 and WOW64 x86 targets.)
@@ -3194,7 +3225,7 @@ namespace Cda.App
                 StatusText.Text = "Attach to a process first (Attach to process…), then Capture Windows API.";
                 return;
             }
-            if (_capture != null || _dllCapture != null || _apiLaunch != null ||
+            if (CaptureTransitionPending || _capture != null || _dllCapture != null || _apiLaunch != null ||
                 _childFollow != null || _hwbp != null)
             {
                 StatusText.Text = "Capture already running — stop it first.";
@@ -3292,7 +3323,7 @@ namespace Cda.App
                 StatusText.Text = "Attach to a process first (Attach to process…), then Detect dialog caller.";
                 return;
             }
-            if (_capture != null || _dllCapture != null || _apiLaunch != null ||
+            if (CaptureTransitionPending || _capture != null || _dllCapture != null || _apiLaunch != null ||
                 _childFollow != null || _hwbp != null)
             {
                 StatusText.Text = "Capture already running — stop it first.";
@@ -3431,7 +3462,7 @@ namespace Cda.App
                 StatusText.Text = "Attach to a process first (Attach to process…), then Capture imports (IAT).";
                 return;
             }
-            if (_capture != null || _dllCapture != null || _apiLaunch != null ||
+            if (CaptureTransitionPending || _capture != null || _dllCapture != null || _apiLaunch != null ||
                 _childFollow != null || _hwbp != null)
             {
                 StatusText.Text = "Capture already running — stop it first.";
@@ -3548,7 +3579,7 @@ namespace Cda.App
 
         private async void LaunchSurfaceCapture(LaunchApiCapture.HookMode mode, string modeLabel)
         {
-            if (_capture != null || _dllCapture != null || _apiLaunch != null ||
+            if (CaptureTransitionPending || _capture != null || _dllCapture != null || _apiLaunch != null ||
                 _childFollow != null || _hwbp != null)
             {
                 StatusText.Text = "Capture already running — stop it first.";
@@ -3637,7 +3668,7 @@ namespace Cda.App
             {
                 if (targetGeneration != _targetGeneration || !ReferenceEquals(_apiLaunch, worker))
                 {
-                    h.Session.Dispose();
+                    DisposeCapture(h.Session);
                     return;
                 }
                 OnApiLaunchHooked(h, worker, targetGeneration);
@@ -3646,6 +3677,11 @@ namespace Cda.App
             {
                 if (targetGeneration == _targetGeneration && ReferenceEquals(_apiLaunch, worker))
                     OnMoreDialogsHooked(funcs, modules);
+            }));
+            worker.ProbeExpired += key => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (targetGeneration == _targetGeneration && ReferenceEquals(_apiLaunch, worker))
+                    _probeRequested.Remove(key);
             }));
             worker.BranchConfirmed += c => Dispatcher.BeginInvoke(new Action(() =>
             {
@@ -3676,7 +3712,7 @@ namespace Cda.App
         {
             if (targetGeneration != _targetGeneration || !ReferenceEquals(_apiLaunch, worker))
             {
-                h.Session.Dispose();
+                DisposeCapture(h.Session);
                 return;
             }
 
@@ -3684,7 +3720,7 @@ namespace Cda.App
             {
                 Diag($"{SurfaceNoun(h.Mode)} discovered but no entry could be hooked " +
                      $"({h.FirstError ?? "no candidate"}).");
-                h.Session.Dispose();
+                DisposeCapture(h.Session);
                 StopApiLaunch(); // detach the debug loop; nothing is being captured
                 return;
             }
@@ -3893,7 +3929,7 @@ namespace Cda.App
         // written to the target's .text.
         private void StartIatCaptureOn(List<(ulong Slot, ulong Target)> imports, string label)
         {
-            if (_session == null || imports.Count == 0) return;
+            if (_session == null || imports.Count == 0 || CaptureTransitionPending || _capture != null) return;
             if (!_session.Process.IsAlive)
             {
                 Diag($"couldn't start IAT capture on {label} — target process has exited.");
@@ -3919,7 +3955,7 @@ namespace Cda.App
 
                 if (instrumented == 0)
                 {
-                    _capture?.Dispose();
+                    DisposeCapture(_capture);
                     _capture = null;
                     Diag($"couldn't start IAT capture on {label} — {firstError ?? "no slot could be hooked."}");
                     return;
@@ -3937,7 +3973,7 @@ namespace Cda.App
             {
                 string why = _session.Process.IsAlive ? ex.Message : "target process has exited.";
                 Diag("start IAT capture failed: " + why);
-                _capture?.Dispose();
+                DisposeCapture(_capture);
                 _capture = null;
             }
         }
@@ -3958,7 +3994,7 @@ namespace Cda.App
                 StatusText.Text = "Attach to a process first (Attach to process…), then select a function and Capture (hardware bp).";
                 return;
             }
-            if (_capture != null || _dllCapture != null || _apiLaunch != null || _childFollow != null || _hwbp != null)
+            if (CaptureTransitionPending || _capture != null || _dllCapture != null || _apiLaunch != null || _childFollow != null || _hwbp != null)
             {
                 StatusText.Text = "Capture already running — stop it first.";
                 return;
@@ -4001,10 +4037,14 @@ namespace Cda.App
             PlayBar.SetData(_liveDataset);
 
             var hb = new HwBreakpointCapture(_session.Process.Pid, new List<ulong> { _selectedFunctionAddr });
-            hb.Log += m => Dispatcher.BeginInvoke(new Action(() => Diag(m)));
-            hb.RecordsCaptured += recs => Dispatcher.BeginInvoke(new Action(() => ApplyHwRecords(recs)));
+            hb.Log += m => Dispatcher.BeginInvoke(new Action(() => { if (ReferenceEquals(_hwbp, hb)) Diag(m); }));
+            hb.RecordsCaptured += recs => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (ReferenceEquals(_hwbp, hb)) ApplyHwRecords(recs);
+            }));
             hb.TargetExited += () => Dispatcher.BeginInvoke(new Action(() =>
             {
+                if (!ReferenceEquals(_hwbp, hb)) return;
                 Diag("hardware bp: target exited or detached — capture stopped.");
                 StopHwbp();
             }));
@@ -4044,8 +4084,8 @@ namespace Cda.App
             var worker = _hwbp;
             if (worker != null)
             {
+                _hwbp = null; // invalidate queued callbacks before joining the worker
                 worker.Dispose();
-                if (ReferenceEquals(_hwbp, worker)) _hwbp = null;
             }
             UpdateClearCallsState();
         }
@@ -5536,7 +5576,7 @@ namespace Cda.App
         private void StartCaptureOn(List<ulong> candidates, string label, int maxFunctions = 1, int bufferRecords = 2048, bool preserveLog = false)
         {
             if (_session == null || candidates.Count == 0) return;
-            if (_capture != null || _pollTimer != null)
+            if (CaptureTransitionPending || IsCaptureRunning() || _pollTimer != null)
             {
                 StatusText.Text = "Capture already running — stop it first.";
                 return;
@@ -5561,6 +5601,8 @@ namespace Cda.App
                     maxFunctions: maxFunctions, bufferRecords: bufferRecords,
                     out int instrumented, out int skipped, out string? firstError,
                     knownModules: null, captureReturns: CaptureReturns?.IsChecked == true);
+                if (preserveLog) _capture.ContinueTimeline(_traceTimestampOrigin);
+                else { _traceTimestampOrigin = null; FunctionList.ResetCounts(); }
                 ResetRunawayTracking();
                 CallList.Configure(_moduleMap);
                 // A refocus / single-function start within the same session keeps the
@@ -5578,7 +5620,7 @@ namespace Cda.App
 
                 if (instrumented == 0)
                 {
-                    _capture?.Dispose();
+                    DisposeCapture(_capture);
                     _capture = null;
                     string why = firstError ?? "no candidate could be safely hooked.";
                     Diag($"couldn't start capture on {label} — {why}");
@@ -5601,7 +5643,7 @@ namespace Cda.App
             {
                 string why = _session.Process.IsAlive ? ex.Message : "target process has exited.";
                 Diag("start capture failed: " + why);
-                _capture?.Dispose();
+                DisposeCapture(_capture);
                 _capture = null;
             }
         }
@@ -5719,8 +5761,7 @@ namespace Cda.App
             if (oldCount == 0 || _captured[oldCount - 1].Time.CompareTo(ordered[0].Time) <= 0)
             {
                 _captured.AddRange(ordered);
-                int over = _captured.Count - ChildKeepLast;
-                if (over > 0) _captured.RemoveRange(0, over);
+
                 return;
             }
 
@@ -5738,8 +5779,7 @@ namespace Cda.App
                     _captured[write--] = ordered[right--];
             }
             while (right >= 0) _captured[write--] = ordered[right--];
-            int excess = _captured.Count - ChildKeepLast;
-            if (excess > 0) _captured.RemoveRange(0, excess);
+
         }
 
         private void OnCaptureConditionChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
@@ -5889,14 +5929,13 @@ namespace Cda.App
                         var stopped = await Task.Run(() => cap.CompleteDecodedPoll(decoded));
                         var tail = await Task.Run(cap.StopAndDrain);
                         stopped.AddRange(tail);
-                        FinishPoll();
                         CompleteExplicitStop(cap, stopped, _stoppingCaptureWasDialog);
+                        FinishPoll();
                     }
                     else
                     {
                         FinishPoll();
-                        try { cap.Dispose(); }
-                        catch (Exception ex) { RetainFailedCleanup(cap, ex); }
+                        DisposeCapture(cap);
                     }
                     return;
                 }
@@ -5927,12 +5966,7 @@ namespace Cda.App
                 }
                 else
                 {
-                    try
-                    {
-                        cap.Dispose();
-                        if (ReferenceEquals(_stoppingCapture, cap)) _stoppingCapture = null;
-                    }
-                    catch (Exception cleanupError) { RetainFailedCleanup(cap, cleanupError); }
+                    RetainFailedCleanup(cap, ex);
                     FinishPoll();
                 }
                 return;
@@ -5960,8 +5994,7 @@ namespace Cda.App
                 }
                 else
                 {
-                    try { cap.Dispose(); }
-                    catch (Exception ex) { RetainFailedCleanup(cap, ex); }
+                    DisposeCapture(cap);
                 }
                 FinishPoll();
                 return;
@@ -6154,6 +6187,7 @@ namespace Cda.App
             if (_captureBursting) { _captureBursting = false; System.Windows.Input.Mouse.OverrideCursor = null; }
             if (_pollTimer != null) { _pollTimer.Stop(); _pollTimer.Tick -= OnPollTick; _pollTimer = null; }
             var cap = _capture;
+            if (cap != null) _traceTimestampOrigin = cap.TimestampOrigin;
             _capture = null; // mark inactive immediately so an in-flight poll disposes its own session
             if (cap != null && !_polling)
             {
@@ -6161,6 +6195,8 @@ namespace Cda.App
                 try
                 {
                     var tail = cap.StopAndDrain();
+                    _traceTimestampOrigin = cap.TimestampOrigin;
+                    ReportIncompleteReturns(cap);
                     CallList.RefreshCompletedReturns();
                     ApplyCaptureCondition(tail);
                     AppendCapturedTimeOrdered(tail);
@@ -6223,6 +6259,8 @@ namespace Cda.App
             CaptureSession cap, List<CallRecord> tail, bool wasDialogMode)
         {
             if (!ReferenceEquals(_stoppingCapture, cap)) return;
+            _traceTimestampOrigin = cap.TimestampOrigin;
+            ReportIncompleteReturns(cap);
             _stoppingCapture = null;
             if (_discardStoppingTail)
             {
@@ -6259,6 +6297,19 @@ namespace Cda.App
             UpdateClearCallsState();
         }
 
+        private void ReportIncompleteReturns(CaptureSession cap)
+        {
+            if (cap.OutstandingReturnsAtStop > 0)
+                Diag($"Capture stopped with {cap.OutstandingReturnsAtStop} return(s) still outstanding; those calls remain incomplete.");
+        }
+
+        private void DisposeCapture(CaptureSession? capture)
+        {
+            if (capture == null) return;
+            try { capture.Dispose(); }
+            catch (Exception ex) { RetainFailedCleanup(capture, ex); }
+        }
+
         private void RetainFailedCleanup(CaptureSession capture, Exception error)
         {
             if (!_cleanupRetries.Contains(capture)) _cleanupRetries.Add(capture);
@@ -6272,6 +6323,8 @@ namespace Cda.App
 
         private void RetryFailedCaptureCleanup()
         {
+            try { CaptureSession.RetryFailedCleanup(); }
+            catch (Exception ex) { Diag(ex.Message); }
             for (int i = _cleanupRetries.Count - 1; i >= 0; i--)
             {
                 try
@@ -6881,6 +6934,14 @@ namespace Cda.App
                 return;
             }
 
+            StopCapture();
+            if (CaptureTransitionPending)
+            {
+                e.Cancel = true;
+                _closeAfterPoll = false;
+                StatusText.Text = "Target cleanup is incomplete. Retry Stop before closing.";
+                return;
+            }
             base.OnClosing(e);
         }
 
@@ -6907,8 +6968,7 @@ namespace Cda.App
                 _pollTimer.Tick -= OnPollTick;
                 _pollTimer = null;
             }
-            try { _capture?.Dispose(); }
-            catch (Exception ex) { RetainFailedCleanup(_capture!, ex); }
+            DisposeCapture(_capture);
             RetryFailedCaptureCleanup();
             _session?.Dispose();
             DisposeFileMap();

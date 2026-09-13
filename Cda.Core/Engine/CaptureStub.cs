@@ -40,9 +40,8 @@ namespace Cda.Core.Engine
     /// x64 table-based unwinder mis-unwind and crash. This is handled by a first-chance
     /// <b>vectored exception handler</b> installed in the target
     /// (<see cref="BuildReturnVehX64"/>): before any unwind, it restores every
-    /// outstanding redirected return address at/above the fault SP to its real value, so
-    /// the unwinder sees the correct address. Restoring a slot only un-redirects that one
-    /// call (no crash), so it is always safe. If the handler cannot be installed,
+    /// armed redirect owned by the faulting thread, inside its stack bounds and
+    /// still containing that context's return-stub address, before unwinding. If the handler cannot be installed,
     /// x64 capture stays in entry-only mode; it never redirects a return without
     /// this safety net. (x86's chain-based SEH is unaffected and needs no handler.)
     ///
@@ -65,6 +64,7 @@ namespace Cda.Core.Engine
         /// it.
         /// </summary>
         public const int StackSlots = 64;
+        public const int MaxCodeBytes = 1024;
 
         /// <summary>Set in the record's argCount field to mark a return record (paired
         /// to its call by correlation id). The real argument count is the low bits.</summary>
@@ -87,7 +87,9 @@ namespace Cda.Core.Engine
         internal const int CtxOrigRet = 8;  // pointer-sized: real return address
         internal const int CtxCorrId = 16;  // u32: the owning call's correlation id
         internal const int CtxSlotAddr = 24;// pointer-sized: stack address of the overwritten return slot
-        internal const int ReturnContextSize = 32;
+        internal const int CtxThreadId = 32;
+        internal const int CtxRedirect = 40;
+        internal const int ReturnContextSize = 48;
 
         /// <summary>Bytes a record occupies for the given fixed argument count.</summary>
         public static int RecordSize(int argCount)
@@ -130,6 +132,16 @@ namespace Cda.Core.Engine
             // state unchanged when we chain to the trampoline.
             a.pushfd();
             a.pushad(); // 32 bytes; with pushfd, original esp = esp + 36
+            var writerDone = a.CreateLabel();
+            var writerDrop = a.CreateLabel();
+            var writerRelease = a.CreateLabel();
+            a.mov(ebx, ctrl);
+            a.xor(eax, eax);
+            a.mov(edx, 1);
+            a.@lock.cmpxchg(__dword_ptr[ebx + CaptureBuffer.WriterGateOffset], edx);
+            a.jnz(writerDrop);
+            a.cmp(__dword_ptr[ebx + CaptureBuffer.EnabledOffset], 0);
+            a.je(writerRelease);
 
             // Atomically claim a ring slot: eax = our sequence number (correlation
             // id), claimSeq++. index = seq & (slotCount-1); offset = index *
@@ -258,8 +270,16 @@ namespace Cda.Core.Engine
                 a.mov(__dword_ptr[ebx + CtxSlotAddr + 4], 0);
                 a.mov(__dword_ptr[esp + 36], unchecked((int)(uint)returnStubAddress)); // redirect the return
                 a.Label(ref skip);
+                a.nop(); // Iced associates only one label with an instruction.
             }
 
+            a.Label(ref writerRelease);
+            a.mov(ebx, ctrl);
+            a.mov(__dword_ptr[ebx + CaptureBuffer.WriterGateOffset], 0);
+            a.jmp(writerDone);
+            a.Label(ref writerDrop);
+            a.@lock.inc(__dword_ptr[ebx + CaptureBuffer.ContentionDropsOffset]);
+            a.Label(ref writerDone);
             a.popad();
             a.popfd();
             a.jmp(trampolineAddress);
@@ -303,8 +323,10 @@ namespace Cda.Core.Engine
             var a = new Assembler(64);
 
             // Save flags + the registers we touch. 8 pushes = 64 bytes, so the
-            // entry rsp = current rsp + 64. We push rcx/rdx/r8/r9 so we have a
+            // entry rsp = current rsp + 80. We push rcx/rdx/r8/r9 so we have a
             // stable place to read the register args from and to restore them.
+            a.push(r10);
+            a.push(r11);
             a.push(rax);   // [rsp+56] after all pushes
             a.push(rbx);   // [rsp+48]
             a.push(rcx);   // [rsp+40]  arg0
@@ -313,9 +335,18 @@ namespace Cda.Core.Engine
             a.push(r9);    // [rsp+16]  arg3
             a.push(rdi);   // [rsp+8]
             a.pushfq();    // [rsp+0]
-            // entry return address (source) = [rsp+64]; stack arg5 = [rsp+104]
+            // entry return address = [rsp+80]; stack arg5 = [rsp+120]
 
+            var writerDone = a.CreateLabel();
+            var writerDrop = a.CreateLabel();
+            var writerRelease = a.CreateLabel();
             a.mov(rbx, controlAddress);
+            a.xor(eax, eax);
+            a.mov(edx, 1);
+            a.@lock.cmpxchg(__dword_ptr[rbx + CaptureBuffer.WriterGateOffset], edx);
+            a.jnz(writerDrop);
+            a.cmp(__dword_ptr[rbx + CaptureBuffer.EnabledOffset], 0);
+            a.je(writerRelease);
             a.mov(eax, 1);
             a.@lock.xadd(__dword_ptr[rbx + 8], eax); // eax = old claimSeq (correlation id; zero-extends rax)
             a.mov(ecx, eax);                          // keep the correlation id (rcx free until the snapshot loop)
@@ -331,13 +362,13 @@ namespace Cda.Core.Engine
             a.mov(__dword_ptr[rdi + OffTimestamp], eax);
             a.mov(__dword_ptr[rdi + OffTimestamp + 4], edx);
 
-            a.mov(rax, __qword_ptr[rsp + 64]);        // source = return address
+            a.mov(rax, __qword_ptr[rsp + 80]);        // source = return address
             a.mov(__qword_ptr[rdi + OffSource], rax);
 
             a.mov(rax, destination);                  // destination (imm64)
             a.mov(__qword_ptr[rdi + OffDestination], rax);
 
-            a.lea(rax, __[rsp + 64]);                  // stack pointer at entry
+            a.lea(rax, __[rsp + 80]);                  // stack pointer at entry
             a.mov(__qword_ptr[rdi + OffStackPointer], rax);
 
             a.mov(__dword_ptr[rdi + OffArgCount], argCount); // kind = call (high bit clear)
@@ -357,10 +388,10 @@ namespace Cda.Core.Engine
                 {
                     var unavailable = a.CreateLabel();
                     var stored = a.CreateLabel();
-                    a.lea(rbx, __[rsp + 104 + (i - 4) * 8]);
+                    a.lea(rbx, __[rsp + 120 + (i - 4) * 8]);
                     a.cmp(rbx, r11);
                     a.jae(unavailable);
-                    a.mov(rax, __qword_ptr[rsp + 104 + (i - 4) * 8]);
+                    a.mov(rax, __qword_ptr[rsp + 120 + (i - 4) * 8]);
                     a.jmp(stored);
                     a.Label(ref unavailable);
                     a.xor(eax, eax);
@@ -372,7 +403,7 @@ namespace Cda.Core.Engine
             // Stack snapshot: copy only the words below StackBase.
             // rbx/rdx/rcx/rax are all saved and restored by the pops below; rdi
             // (the record base) is kept for the derefCount write and the redirect.
-            a.lea(rbx, __[rsp + 64]);                 // source = entry rsp
+            a.lea(rbx, __[rsp + 80]);                 // source = entry rsp
             a.cmp(r11, rbx);
             var noStack = a.CreateLabel();
             var countReady = a.CreateLabel();
@@ -418,18 +449,29 @@ namespace Cda.Core.Engine
                 a.mov(edx, 2);                                    // claimed, not yet armed
                 a.@lock.cmpxchg(__dword_ptr[rbx + CtxBusy], edx); // ZF=1 if acquired
                 a.jnz(skip);                                      // busy → do not redirect
-                a.mov(rax, __qword_ptr[rsp + 64]);                // original return address
+                a.mov(rax, __qword_ptr[rsp + 80]);                // original return address
                 a.mov(__qword_ptr[rbx + CtxOrigRet], rax);
                 a.mov(eax, __dword_ptr[rdi + OffCorrelation]);    // correlation id
                 a.mov(__dword_ptr[rbx + CtxCorrId], eax);
-                a.lea(rax, __[rsp + 64]);                         // address of the return slot (for the VEH fixup)
+                a.lea(rax, __[rsp + 80]);                         // address of the return slot (for the VEH fixup)
                 a.mov(__qword_ptr[rbx + CtxSlotAddr], rax);
-                a.mov(__dword_ptr[rbx + CtxBusy], 1);             // publish only after the context is complete
+                a.mov(rax, __qword_ptr.gs[0x48]); // owning native thread ID
+                a.mov(__qword_ptr[rbx + CtxThreadId], rax);
                 a.mov(rax, returnStubAddress);
-                a.mov(__qword_ptr[rsp + 64], rax);                // redirect the return
+                a.mov(__qword_ptr[rbx + CtxRedirect], rax);
+                a.mov(__qword_ptr[rsp + 80], rax);
+                a.mov(__dword_ptr[rbx + CtxBusy], 1); // publish the installed redirect
                 a.Label(ref skip);
+                a.nop(); // Keep the redirect exit distinct from writerRelease.
             }
 
+            a.Label(ref writerRelease);
+            a.mov(rbx, controlAddress);
+            a.mov(__dword_ptr[rbx + CaptureBuffer.WriterGateOffset], 0);
+            a.jmp(writerDone);
+            a.Label(ref writerDrop);
+            a.@lock.inc(__dword_ptr[rbx + CaptureBuffer.ContentionDropsOffset]);
+            a.Label(ref writerDone);
             a.popfq();
             a.pop(rdi);
             a.pop(r9);
@@ -438,6 +480,8 @@ namespace Cda.Core.Engine
             a.pop(rcx);
             a.pop(rbx);
             a.pop(rax);
+            a.pop(r11);
+            a.pop(r10);
             // (chain to trampoline is appended below as a RIP-relative indirect jmp)
 
             var writer = new Cda.Core.Cpu.ListCodeWriter();
@@ -487,7 +531,16 @@ namespace Cda.Core.Engine
             a.push(rdi);   // [rsp+8]
             a.pushfq();    // [rsp+0]
 
+            var writerDone = a.CreateLabel();
+            var writerDrop = a.CreateLabel();
+            var writerRelease = a.CreateLabel();
             a.mov(rbx, controlAddress);
+            a.xor(eax, eax);
+            a.mov(edx, 1);
+            a.@lock.cmpxchg(__dword_ptr[rbx + CaptureBuffer.WriterGateOffset], edx);
+            a.jnz(writerDrop);
+            a.cmp(__dword_ptr[rbx + CaptureBuffer.EnabledOffset], 0);
+            a.je(writerRelease);
             a.mov(eax, 1);
             a.@lock.xadd(__dword_ptr[rbx + 8], eax);
             a.mov(ecx, eax);                           // this return record's own claim sequence
@@ -524,6 +577,14 @@ namespace Cda.Core.Engine
             a.not(ecx);
             a.mov(__dword_ptr[rdi + commitInverseOff], ecx);
 
+            a.Label(ref writerRelease);
+            a.mov(rbx, controlAddress);
+            a.mov(__dword_ptr[rbx + CaptureBuffer.WriterGateOffset], 0);
+            a.jmp(writerDone);
+            a.Label(ref writerDrop);
+            a.@lock.inc(__dword_ptr[rbx + CaptureBuffer.ContentionDropsOffset]);
+            a.Label(ref writerDone);
+            a.mov(rbx, returnCtxAddress);
             a.mov(r11, __qword_ptr[rbx + CtxOrigRet]); // grab the resume address (last read of ctx)
             a.mov(__dword_ptr[rbx + CtxBusy], 0);      // release the hook's return slot
 
@@ -572,7 +633,17 @@ namespace Cda.Core.Engine
             a.pushfd();      // [entrySP-28]  (esp is now entrySP-28)
 
             a.mov(eax, 1);
+            var writerDone = a.CreateLabel();
+            var writerDrop = a.CreateLabel();
+            var writerRelease = a.CreateLabel();
             a.mov(ebx, ctrl);
+            a.xor(eax, eax);
+            a.mov(edx, 1);
+            a.@lock.cmpxchg(__dword_ptr[ebx + CaptureBuffer.WriterGateOffset], edx);
+            a.jnz(writerDrop);
+            a.cmp(__dword_ptr[ebx + CaptureBuffer.EnabledOffset], 0);
+            a.je(writerRelease);
+            a.mov(eax, 1);
             a.@lock.xadd(__dword_ptr[ebx + 8], eax);
             a.mov(ecx, eax);                           // this return record's own claim sequence
             a.and(eax, mask);
@@ -613,6 +684,14 @@ namespace Cda.Core.Engine
             a.not(ecx);
             a.mov(__dword_ptr[edi + commitInverseOff], ecx);
 
+            a.Label(ref writerRelease);
+            a.mov(ebx, ctrl);
+            a.mov(__dword_ptr[ebx + CaptureBuffer.WriterGateOffset], 0);
+            a.jmp(writerDone);
+            a.Label(ref writerDrop);
+            a.@lock.inc(__dword_ptr[ebx + CaptureBuffer.ContentionDropsOffset]);
+            a.Label(ref writerDone);
+            a.mov(ebx, ctx);
             a.mov(eax, __dword_ptr[ebx + CtxOrigRet]);  // resume address
             a.mov(__dword_ptr[esp + 24], eax);          // store it in the reserved slot ([entrySP-4])
             a.mov(__dword_ptr[ebx + CtxBusy], 0);       // release the hook's return slot (resume already copied)
@@ -636,12 +715,9 @@ namespace Cda.Core.Engine
         /// return address points at the return stub, which has no <c>.pdata</c> unwind
         /// info — so a C++/SEH exception unwinding through that live frame would
         /// mis-unwind and crash. This handler, run first-chance on the faulting thread
-        /// BEFORE any unwind, restores every outstanding redirected return address
-        /// at/above the fault SP back to its original value (and releases the slot), so
-        /// the unwinder sees the real return address. Restoring a slot is always benign
-        /// — it just un-redirects that one call (no crash, no corruption) — so no
-        /// per-thread stack-bounds check is needed, and touching another thread's slot
-        /// (if within range) only costs that call its return value. It iterates the
+        /// BEFORE any unwind, restores only armed contexts owned by this native thread,
+        /// inside its stack bounds, whose stack slot still contains the expected redirect.
+        /// Other threads' contexts are never touched. It iterates the
         /// context registry (a <c>u64 count</c> followed by <c>count</c> u64 ctx
         /// addresses). Signature <c>LONG Veh(PEXCEPTION_POINTERS)</c> (rcx); returns 0
         /// (EXCEPTION_CONTINUE_SEARCH). Uses only volatile registers → leaf, no unwind
@@ -664,13 +740,18 @@ namespace Cda.Core.Engine
             a.mov(r8, __qword_ptr[r10]);              // r8 = ctx address
             a.cmp(__dword_ptr[r8 + CtxBusy], 1);
             a.jne(next);                              // not a fully armed redirect
+            a.mov(rdx, __qword_ptr.gs[0x48]);
+            a.cmp(__qword_ptr[r8 + CtxThreadId], rdx);
+            a.jne(next); // never inspect or release another thread's return context
             a.mov(rax, __qword_ptr[r8 + CtxSlotAddr]);// rax = slot address
             a.cmp(rax, r11);
             a.jb(next);                               // below the fault SP → skip
-            a.mov(rdx, r11);
-            a.add(rdx, scanBytes);
+            a.mov(rdx, __qword_ptr.gs[8]); // current thread StackBase
             a.cmp(rax, rdx);
             a.jae(next);                              // too far above → skip
+            a.mov(rdx, __qword_ptr[r8 + CtxRedirect]);
+            a.cmp(__qword_ptr[rax], rdx);
+            a.jne(next); // ret already consumed it, or the slot belongs to another frame
             a.mov(rdx, __qword_ptr[r8 + CtxOrigRet]); // original return address
             a.mov(__qword_ptr[rax], rdx);             // restore the return slot
             a.mov(__dword_ptr[r8 + CtxBusy], 0);      // release it

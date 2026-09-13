@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Collections.Generic;
 using Cda.Core.Model;
 
 namespace Cda.Core.Engine
@@ -46,6 +47,8 @@ namespace Cda.Core.Engine
             try
             {
                 SaveCore(tempPath, ds);
+                if (new FileInfo(tempPath).Length > MaxArchiveBytes)
+                    throw new InvalidDataException("Trace exceeds the supported file size; the previous archive was preserved.");
                 if (File.Exists(fullPath)) File.Replace(tempPath, fullPath, null);
                 else File.Move(tempPath, fullPath);
             }
@@ -77,6 +80,9 @@ namespace Cda.Core.Engine
                 w.Write(m.PreferredBaseAddress);
             }
 
+            var counts = new System.Collections.Generic.Dictionary<ulong, long>();
+            foreach (var record in ds.Records)
+                if (!record.IsReturn) counts[record.Destination] = counts.GetValueOrDefault(record.Destination) + 1;
             w.Write(ds.Functions.Count);
             foreach (var f in ds.Functions)
             {
@@ -84,7 +90,7 @@ namespace Cda.Core.Engine
                 w.Write(f.ModuleBase);
                 w.Write(f.DisplayAddress);
                 WriteOpt(w, f.Name);
-                w.Write(f.CallCount);
+                w.Write(counts.GetValueOrDefault(f.Address));
             }
 
             w.Write(ds.Records.Count);
@@ -221,6 +227,12 @@ namespace Cda.Core.Engine
                 ds.Records.Add(rec);
             }
 
+            // Older archives may contain stale UI-only function counters.
+            var counts = new System.Collections.Generic.Dictionary<ulong, long>();
+            foreach (var record in ds.Records)
+                if (!record.IsReturn) counts[record.Destination] = counts.GetValueOrDefault(record.Destination) + 1;
+            foreach (var function in ds.Functions) function.CallCount = counts.GetValueOrDefault(function.Address);
+            ds.Records.Sort((a, b) => a.Time.CompareTo(b.Time));
             return ds;
         }
 
@@ -271,17 +283,31 @@ namespace Cda.Core.Engine
                     $"This trace ({ds.Records.Count:N0} records) exceeds the " +
                     $"{MaxArchiveBytes / (1024 * 1024)} MB archive limit CDA can reopen.");
             ValidateTimeRange(ds.TimeStart, ds.TimeEnd);
+            var budget = new AllocationBudget(MaxArchiveBytes);
+            budget.Reserve(estimated, "trace objects");
+            void ReserveString(string? value)
+            {
+                if (value != null) budget.Reserve(32L + 3L * System.Text.Encoding.UTF8.GetByteCount(value), "trace strings");
+            }
+            void ReserveDeref(Dereference value)
+            {
+                ValidateDereference(value);
+                budget.Reserve(24L + (value.Data?.Length ?? 0), "dereference payload");
+            }
 
             foreach (var m in ds.Modules)
             {
                 if (m == null) throw new InvalidDataException("A module entry is null.");
                 CheckString(m.Name, "module name");
                 CheckString(m.Path, "module path");
+                ReserveString(m.Name ?? "");
+                ReserveString(m.Path);
             }
             foreach (var f in ds.Functions)
             {
                 if (f == null) throw new InvalidDataException("A function entry is null.");
                 CheckString(f.Name, "function name");
+                ReserveString(f.Name);
             }
             foreach (var record in ds.Records)
             {
@@ -291,9 +317,15 @@ namespace Cda.Core.Engine
                 CheckCount(record.StackSnapshot?.Length ?? 0, MaxSnapshotWords, "stack snapshot word");
                 CheckCount(record.IntegerArgs?.Length ?? 0, MaxArguments, "argument");
                 CheckCount(record.Dereferences?.Length ?? 0, MaxDereferences, "dereference");
-                foreach (var d in record.Dereferences ?? Array.Empty<Dereference>())
-                    ValidateDereference(d);
-                if (record.ReturnDereference != null) ValidateDereference(record.ReturnDereference);
+                budget.Reserve(24L + 8L * (record.StackSnapshot?.Length ?? 0), "stack snapshots");
+                budget.Reserve(24L + 8L * (record.IntegerArgs?.Length ?? 0), "arguments");
+                budget.Reserve(24L + 64L * (record.Dereferences?.Length ?? 0), "dereferences");
+                foreach (var d in record.Dereferences ?? Array.Empty<Dereference>()) ReserveDeref(d);
+                if (record.ReturnDereference != null)
+                {
+                    budget.Reserve(64, "return dereference");
+                    ReserveDeref(record.ReturnDereference);
+                }
             }
         }
 

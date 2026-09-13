@@ -81,7 +81,8 @@ namespace Cda.Core.Process
 
         public static TargetProcess Attach(int pid, bool forWrite = false)
         {
-            var access = NativeMethods.ProcessAccess.QueryLimitedInformation |
+            var access = NativeMethods.ProcessAccess.QueryInformation |
+                         NativeMethods.ProcessAccess.QueryLimitedInformation |
                          NativeMethods.ProcessAccess.VmRead;
             if (forWrite)
                 access |= NativeMethods.ProcessAccess.VmWrite | NativeMethods.ProcessAccess.VmOperation

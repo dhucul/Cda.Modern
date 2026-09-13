@@ -1,7 +1,7 @@
 # Architecture
 
 How the engine works: discovering functions, splicing inline hooks, capturing
-calls through a lock-free ring buffer, and supporting **both x86 and x64** targets
+calls through a bounded ring buffer, and supporting **both x86 and x64** targets
 from one codebase. The UI is covered in `README.md`; this document is the engine
 (`Cda.Core`).
 
@@ -178,15 +178,19 @@ in the target.
 
 ## Ring buffer protocol
 
-`Engine/CaptureBuffer` is an in-target, lock-free ring plus a 16-byte control block,
+`Engine/CaptureBuffer` is an in-target ring with serialized publishers and a 32-byte control block,
 both allocated in the target's address space.
 
 ```
-control block (16 B): u32 magic 'CDAR' | u32 slotCount | u32 claimSeq | u32 recordSize
+control block (32 B): u32 magic 'CDAR' | u32 slotCount | u32 claimSeq | u32 recordSize
+                      u32 writerGate | u32 contentionDrops | u32 enabled | u32 reserved
 data: slotCount × recordSize, slotCount rounded up to a power of two
 ```
 
-Each hooked thread claims a slot by atomically incrementing `claimSeq`. The host
+Each hooked thread first tries to acquire the publisher gate without waiting. A
+contending thread increments `contentionDrops` and continues the original function.
+The owner checks admission, claims a slot, publishes its payload and commit footer,
+and releases the gate. Only one publisher can write a slot, including after wraparound. The host
 remembers the last sequence it drained; `DrainSince(ref readSeq, out recordsLost)`
 copies the range twice and advances through only the contiguous slots whose
 sequence/complement commit footer is stable in both snapshots. A claimed slot still
@@ -196,7 +200,8 @@ full ring ahead (lapping), only the freshest `slotCount` records survive and the
 are reported as `recordsLost`. A short read of the control block (e.g. the target
 exited) returns empty rather than misreading a zero counter.
 
-The ring is sized so a hooked function can't lap the reader between 100 ms polls.
+Ring capacity reduces, but does not eliminate, loss between 100 ms polls. Both
+ring overruns and publisher contention are included in the loss counter.
 At the defaults (65,536 slots × a 600-byte record) that is ~39 MB in the target. The
 byte size is computed in 64-bit and bounded by a **256 MB ceiling** — a larger record
 (a deeper `StackSlots` snapshot) or a big `bufferRecords` drops the slot count to fit
@@ -648,11 +653,10 @@ unwinding *through* that live frame would make the table-based x64 unwinder mis-
 crash. This is handled by a **first-chance vectored exception handler** installed in the
 target (`CaptureStub.BuildReturnVehX64`, registered by `CaptureSession.TryRegisterReturnVeh`
 via a one-shot remote thread calling `AddVectoredExceptionHandler`). On any exception, the
-handler walks a registry of return contexts and restores every outstanding redirected
-return address at/above the faulting SP to its real value (releasing the slot) *before* the
-unwind proceeds, so the unwinder sees the correct address. Restoring a slot only
-un-redirects that one call — never a crash or corruption — so no per-thread stack-bounds
-check is needed and touching another thread's slot merely costs that call its return value.
+handler examines armed contexts owned by the faulting native thread. It restores a
+slot only when it lies between the faulting SP and that thread's StackBase and still
+contains the expected return-stub address. The entry stub publishes the armed state
+after installing the redirect. Other threads' contexts remain untouched.
 Registration is verified through the remote thread's exit code; if it fails, x64 capture
 stays entry-only rather than redirecting returns without an exception safety net. It is x64-only
 (x86's chain-based SEH is unaffected). Validated by `CaptureVehSelfTest` (the fixup logic)
@@ -704,3 +708,25 @@ the native Iced scan, which would decode its IL/metadata `.text` as garbage.
 The one notable semantic change: the original patched **call sites**; this rewrite
 patches **function entries**, which is architecture-uniform and avoids needing to
 find and rewrite every caller.
+
+## Lifecycle and audit regression guarantees
+
+- Stop closes publisher admission while the target is frozen, restores hooks, waits
+  for the admitted publisher to leave its gate, then drains once. Calls still inside
+  a callee can return safely through retained code; returns outstanding at Stop are
+  reported as incomplete, rather than promised as captured.
+- A failed restoration or resume retains its owner and handle for retry. Starting a
+  new capture is blocked until cleanup succeeds. Closing the UI also checks cleanup.
+- Target switches await both an active poll and a previously requested stop. Hardware
+  callbacks are scoped to their worker, and startup polls have no old process handle.
+- Refocused captures share a TSC origin. Ordinary capture history is not limited by
+  the child-target retention cap; the Calls grid's visible-row cap remains separate.
+- Archive save/load derives function counts from recorded calls. Both paths use the
+  same allocation budget; oversized saves leave an existing destination intact.
+- Bisection subsets are stored as RVAs. Native export hooks require executable
+  sections; IAT installs verify the destination used by their prepared capture stub.
+- PT reconstruction rejects discontinuities. Unconfirmed hardware probes can expire
+  and be requested again. Recoverable first-chance faults are passed to the target.
+- `Cda.Core.Tests` covers native code generation, concurrent publishers, suspension,
+  retryable cleanup, archive budgets, and trace decoding. `Cda.App.Tests` exercises
+  real WPF dispatcher transitions and history retention without showing windows.

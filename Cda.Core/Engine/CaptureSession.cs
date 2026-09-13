@@ -18,21 +18,30 @@ namespace Cda.Core.Engine
     /// First-cut limitations, called out honestly:
     ///   * a bounded number of functions are instrumented (mis-decoded sites are
     ///     skipped rather than risked);
-    ///   * install and teardown freeze the target's threads to avoid patching a
-    ///     running entry, but a thread created during that brief window isn't
-    ///     covered;
+    ///   * install and teardown freeze the target and refuse patches containing
+    ///     a suspended thread's instruction pointer;
     ///   * instrumentation memory is intentionally leaked on stop (a thread may
     ///     still be inside a stub), so it is reclaimed only when the target exits;
-    ///   * records are drained from a lock-free ring sized so the writer cannot
-    ///     lap the reader between polls; if it ever does, the oldest records are
+    ///   * records are drained from a bounded ring with nonblocking, serialized publishers; if it ever does, the oldest records are
     ///     overwritten and counted in <see cref="RecordsLost"/>.
     /// </summary>
     public sealed class CaptureSession : IDisposable
     {
-        private const int StubBytesMax = 512;
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<CaptureSession, byte> FailedCleanup = new();
+        public static bool HasFailedCleanup => !FailedCleanup.IsEmpty;
+        public static void RetryFailedCleanup()
+        {
+            ThreadSuspender.RetryPendingResumes();
+            var errors = new List<Exception>();
+            foreach (var session in FailedCleanup.Keys)
+                try { session.Dispose(); } catch (Exception ex) { errors.Add(ex); }
+            if (errors.Count > 0) throw new AggregateException("Capture cleanup is incomplete.", errors);
+        }
+
+        private const int StubBytesMax = CaptureStub.MaxCodeBytes;
 
         private readonly TargetProcess _process;
-        private readonly RemoteCodeMemory _code;
+        private readonly ICodeMemory _code;
         private readonly CaptureBuffer _buffer;
         private readonly List<InlineHook> _hooks = new();
         private readonly List<IatHook> _iatHooks = new();
@@ -43,6 +52,16 @@ namespace Cda.Core.Engine
         private readonly double _tscFrequency;
         private bool _haveBase;
         private uint _readSeq;
+        private uint _contentionDrops;
+        private bool _admissionClosed;
+        public int OutstandingReturnsAtStop { get; private set; }
+        private readonly List<ulong> _returnContexts = new();
+        public ulong? TimestampOrigin => _haveBase ? _tscBase : null;
+        public void ContinueTimeline(ulong? origin)
+        {
+            if (_haveBase) throw new InvalidOperationException("The timeline must be set before polling.");
+            if (origin is ulong value) { _tscBase = value; _haveBase = true; }
+        }
         private readonly object _drainGate = new();
 
         // Return-value pairing: a call record is remembered by correlation id until
@@ -61,7 +80,7 @@ namespace Cda.Core.Engine
         private ulong _vehRegistry;
         private int _vehCount;
         private const int MaxVehContexts = 16384;
-        private const int VehScanBytes = 0x800000; // 8 MB: how far above the fault SP a redirected slot is looked for
+        private const int VehScanBytes = 0x800000; // legacy builder argument; VEH now uses the owner's StackBase
 
         /// <summary>Records overwritten before a poll could read them (0 in normal use).</summary>
         public long RecordsLost { get; private set; }
@@ -114,7 +133,7 @@ namespace Cda.Core.Engine
             _captureReturns && (!_process.Is64Bit || _vehRegistry != 0);
         public bool CapturesReturns => ReturnCaptureActive;
 
-        private CaptureSession(TargetProcess process, RemoteCodeMemory code,
+        internal CaptureSession(TargetProcess process, ICodeMemory code,
             CaptureBuffer buffer, int argCount, bool captureReturns = false)
         {
             _process = process;
@@ -146,6 +165,7 @@ namespace Cda.Core.Engine
             out int instrumented, out int skipped, out string? firstError,
             IReadOnlyList<ModuleInfo>? knownModules = null, bool captureReturns = false)
         {
+            RetryFailedCleanup();
             var proc = TargetProcess.Attach(pid, forWrite: true);
             RemoteMemory? memory = null;
             CaptureSession? session = null;
@@ -257,9 +277,8 @@ namespace Cda.Core.Engine
                 skipped = 0;
                 firstError = null;
 
-                // Freeze the target while we patch entries so no thread is ever
-                // executing the bytes we're overwriting.
-                using (new ThreadSuspender(proc.Pid))
+                // Freeze and inspect thread instruction pointers before patching entries.
+                using (var suspended = new ThreadSuspender(proc.Pid))
                 {
                     foreach (ulong func in funcList)
                     {
@@ -276,7 +295,7 @@ namespace Cda.Core.Engine
                                 continue;
                             }
 
-                            if (session.InstallHook(func, arch, maxPatch, out string? skipReason))
+                            if (session.InstallHook(func, arch, maxPatch, suspended, out string? skipReason))
                                 instrumented++;
                             else { skipped++; firstError ??= skipReason; }
                         }
@@ -296,9 +315,10 @@ namespace Cda.Core.Engine
             catch
             {
                 bool restored = session == null;
-                try { session?.RestoreAllHooks(); restored = true; } catch { }
-                if (restored) try { memory?.Dispose(); } catch { }
-                proc.Dispose();
+                try { session?.CloseAdmission(); session?.RestoreAllHooks(); restored = true; }
+                catch { if (session != null) FailedCleanup[session] = 0; }
+                if (session == null && restored) try { memory?.Dispose(); } catch { }
+                if (restored) proc.Dispose();
                 throw;
             }
         }
@@ -316,6 +336,7 @@ namespace Cda.Core.Engine
             int pid, IReadOnlyList<(ulong Slot, ulong Target)> imports, int maxFunctions, int bufferRecords,
             out int instrumented, out int skipped, out string? firstError)
         {
+            RetryFailedCleanup();
             var proc = TargetProcess.Attach(pid, forWrite: true);
             RemoteMemory? memory = null;
             CaptureSession? session = null;
@@ -337,7 +358,7 @@ namespace Cda.Core.Engine
                 // pointer exchange. Freeze the process for all slot swaps and keep
                 // one unambiguous owner per aligned IAT slot.
                 var seenSlots = new HashSet<ulong>();
-                using (new ThreadSuspender(proc.Pid))
+                using (var suspended = new ThreadSuspender(proc.Pid))
                 {
                     foreach (var (slotVa, target) in imports)
                     {
@@ -353,6 +374,12 @@ namespace Cda.Core.Engine
                         IatHook? pendingHook = null;
                         try
                         {
+                            byte[] current = new byte[ptr];
+                            if (proc.ReadMemory(slotVa, current) != ptr)
+                                throw new InvalidOperationException("Cannot validate the IAT destination.");
+                            ulong liveTarget = ptr == 8 ? BitConverter.ToUInt64(current) : BitConverter.ToUInt32(current);
+                            if (liveTarget != target)
+                                throw new InvalidOperationException("IAT destination changed since discovery; rediscover before capturing.");
                             ulong stub = memory.Allocate(StubBytesMax, executable: true);
                             byte[] stubBytes = CaptureStub.Build(proc.Is64Bit, stub, target,
                                 buffer.ControlAddress, buffer.DataAddress, target, argCount, buffer.SlotCount);
@@ -361,7 +388,7 @@ namespace Cda.Core.Engine
                             code.Flush(stub, stubBytes.Length);
 
                             if (!IatHook.TryInstall(code, slotVa, stub, proc.Is64Bit,
-                                    out pendingHook, out string? skipReason))
+                                    out pendingHook, out string? skipReason, expectedTarget: target))
                             {
                                 skipped++;
                                 firstError ??= skipReason;
@@ -386,9 +413,10 @@ namespace Cda.Core.Engine
             catch
             {
                 bool restored = session == null;
-                try { session?.RestoreAllHooks(); restored = true; } catch { }
-                if (restored) try { memory?.Dispose(); } catch { }
-                proc.Dispose();
+                try { session?.CloseAdmission(); session?.RestoreAllHooks(); restored = true; }
+                catch { if (session != null) FailedCleanup[session] = 0; }
+                if (session == null && restored) try { memory?.Dispose(); } catch { }
+                if (restored) proc.Dispose();
                 throw;
             }
         }
@@ -402,7 +430,7 @@ namespace Cda.Core.Engine
         /// <c>EntryPointGuard</c>; HookMore trusts ClrMD's managed-method entries,
         /// which are authoritative but have no .pdata to validate against.
         /// </summary>
-        private bool InstallHook(ulong func, ICpuArchitecture arch, int maxPatch, out string? skipReason)
+        private bool InstallHook(ulong func, ICpuArchitecture arch, int maxPatch, ThreadSuspender suspended, out string? skipReason)
         {
             skipReason = null;
 
@@ -414,6 +442,14 @@ namespace Cda.Core.Engine
             {
                 _code.ReleaseNear(stub, StubBytesMax);
                 return false;
+            }
+
+            try { suspended.EnsurePatchSafe(func, hook!.PatchLength, _process.Is64Bit); }
+            catch
+            {
+                _code.ReleaseNear(hook!.Trampoline, hook.PatchLength * 2 + 64);
+                _code.ReleaseNear(stub, StubBytesMax);
+                throw;
             }
 
             // Return-value capture (opt-in): a private return context (zeroed → free)
@@ -473,6 +509,7 @@ namespace Cda.Core.Engine
             _code.Write(stub, stubBytes);
             _code.Flush(stub, stubBytes.Length);
 
+            if (retCtx != 0) _returnContexts.Add(retCtx);
             _hooks.Add(hook);
             try
             {
@@ -554,7 +591,7 @@ namespace Cda.Core.Engine
         {
             lock (_hookGate)
             {
-                if (_disposed) throw new ObjectDisposedException(nameof(CaptureSession));
+                if (_disposed || _stopping || _admissionClosed) throw new ObjectDisposedException(nameof(CaptureSession));
                 skipped = 0;
                 firstError = null;
                 int added = 0;
@@ -567,14 +604,14 @@ namespace Cda.Core.Engine
                 // refuses a site it can't relocate safely, so this can't corrupt code).
                 int maxPatch = _process.Is64Bit ? 24 : 16;
 
-                using (new ThreadSuspender(_process.Pid))
+                using (var suspended = new ThreadSuspender(_process.Pid))
                 {
                     foreach (ulong func in addresses)
                     {
                         if (func == 0 || !have.Add(func)) continue; // skip null / already hooked
                         try
                         {
-                            if (InstallHook(func, arch, maxPatch, out string? skipReason)) added++;
+                            if (InstallHook(func, arch, maxPatch, suspended, out string? skipReason)) added++;
                             else { skipped++; firstError ??= skipReason; }
                         }
                         catch (Exception ex) { skipped++; firstError ??= ex.Message; }
@@ -615,8 +652,9 @@ namespace Cda.Core.Engine
                 int idx = _hooks.FindIndex(h => h.Target == functionAddress);
                 if (idx >= 0)
                 {
-                    using (new ThreadSuspender(_process.Pid))
+                    using (var suspended = new ThreadSuspender(_process.Pid))
                     {
+                        suspended.EnsurePatchSafe(_hooks[idx].Target, _hooks[idx].PatchLength, _process.Is64Bit);
                         _hooks[idx].Remove();
                     }
                     _hooks.RemoveAt(idx);
@@ -628,7 +666,7 @@ namespace Cda.Core.Engine
                 for (int i = _iatHooks.Count - 1; i >= 0; i--)
                 {
                     if (_iatHooks[i].Target != functionAddress) continue;
-                    using (new ThreadSuspender(_process.Pid))
+                    using (var suspended = new ThreadSuspender(_process.Pid))
                         _iatHooks[i].Remove();
                     _iatHooks.RemoveAt(i);
                     removed = true;
@@ -680,6 +718,12 @@ namespace Cda.Core.Engine
             {
                 data = _buffer.DrainSince(_code, ref _readSeq, out int lost);
                 if (lost > 0) RecordsLost += lost;
+                if (_process.IsAlive)
+                {
+                    uint drops = _buffer.ReadContentionDrops(_code);
+                    RecordsLost += unchecked(drops - _contentionDrops);
+                    _contentionDrops = drops;
+                }
             }
             if (data.Length < 8) return new List<CallRecord>();
 
@@ -705,6 +749,12 @@ namespace Cda.Core.Engine
             {
                 advanced = _buffer.DiscardSince(_code, ref _readSeq, out int lost);
                 if (lost > 0) RecordsLost += lost;
+                if (_process.IsAlive)
+                {
+                    uint drops = _buffer.ReadContentionDrops(_code);
+                    RecordsLost += unchecked(drops - _contentionDrops);
+                    _contentionDrops = drops;
+                }
             }
             if (resetReturnPairing)
                 ResetReturnPairingForClear();
@@ -941,40 +991,36 @@ namespace Cda.Core.Engine
                 if (_disposed) return new List<CallRecord>();
                 if (_stopping) throw new InvalidOperationException("Capture stop is already in progress.");
                 _stopping = true;
-                try { RestoreAllHooks(); }
+                try { CloseAdmission(); RestoreAllHooks(); }
                 catch { _stopping = false; throw; }
             }
 
             var tail = new List<CallRecord>();
             try
             {
-                int emptyPasses = 0;
-                uint priorClaim = _buffer.ReadClaimSeq(_code);
-                for (int pass = 0; pass < 200 && emptyPasses < 2; pass++)
+                // Admission is closed while the process is suspended. A stub paused
+                // before acquiring the publisher gate will skip; an admitted publisher
+                // owns the gate until its last payload/context write has completed.
+                long deadline = Environment.TickCount64 + 5000;
+                while (_process.IsAlive && _buffer.HasActiveWriter(_code))
                 {
-                    var batch = Poll();
-                    uint claim = _buffer.ReadClaimSeq(_code);
-                    bool fullyDrained = _readSeq == claim;
-                    if (batch.Count == 0 && fullyDrained && claim == priorClaim)
-                    {
-                        emptyPasses++;
-                        if (emptyPasses < 2) System.Threading.Thread.Sleep(5);
-                    }
-                    else
-                    {
-                        emptyPasses = 0;
-                        tail.AddRange(batch);
-                        System.Threading.Thread.Sleep(5);
-                    }
-                    priorClaim = claim;
-                    if (!_process.IsAlive) break;
+                    if (Environment.TickCount64 >= deadline)
+                        throw new TimeoutException("An admitted capture publisher has not finished; retry Stop.");
+                    System.Threading.Thread.Sleep(5);
                 }
-                if (_process.IsAlive && emptyPasses < 2)
-                    throw new TimeoutException(
-                        "Capture writers did not quiesce after hooks were restored.");
+                tail.AddRange(Poll());
+                OutstandingReturnsAtStop = 0;
+                if (_process.IsAlive)
+                    foreach (ulong context in _returnContexts)
+                    {
+                        byte[] busy = new byte[4];
+                        if (_code.Read(context, busy) == 4 && BitConverter.ToUInt32(busy) != 0)
+                            OutstandingReturnsAtStop++;
+                    }
 
                 lock (_hookGate)
                 {
+                    FailedCleanup.TryRemove(this, out _);
                     _disposed = true;
                     _stopping = false;
                     _process.Dispose();
@@ -986,6 +1032,14 @@ namespace Cda.Core.Engine
                 lock (_hookGate) _stopping = false;
                 throw;
             }
+        }
+
+        private void CloseAdmission()
+        {
+            if (_admissionClosed || !_process.IsAlive) return;
+            using var suspended = new ThreadSuspender(_process.Pid);
+            _buffer.Disable(_code);
+            _admissionClosed = true;
         }
 
         private void RestoreAllHooks()
@@ -1005,7 +1059,7 @@ namespace Cda.Core.Engine
                     using var suspended = new ThreadSuspender(_process.Pid);
                     for (int i = _hooks.Count - 1; i >= 0; i--)
                     {
-                        try { _hooks[i].Remove(); _hooks.RemoveAt(i); }
+                        try { suspended.EnsurePatchSafe(_hooks[i].Target, _hooks[i].PatchLength, _process.Is64Bit); _hooks[i].Remove(); _hooks.RemoveAt(i); }
                         catch (Exception ex) { failures.Add(ex); }
                     }
                     for (int i = _iatHooks.Count - 1; i >= 0; i--)
@@ -1028,9 +1082,10 @@ namespace Cda.Core.Engine
             {
                 if (_disposed) return;
                 if (_stopping) return;
+                try { CloseAdmission(); RestoreAllHooks(); }
+                catch { FailedCleanup[this] = 0; throw; }
+                FailedCleanup.TryRemove(this, out _);
                 _disposed = true;
-                try { RestoreAllHooks(); }
-                catch { /* Dispose must not mask an in-flight failure. */ }
                 // Deliberately DO NOT free the stubs/trampolines/buffer. A thread may
                 // still be executing inside a stub or trampoline, or be poised to
                 // return into one; freeing would crash the target. These regions are

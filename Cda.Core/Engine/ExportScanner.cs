@@ -100,7 +100,7 @@ namespace Cda.Core.Engine
                 foreach (var exp in exports)
                 {
                     if (exp.IsForwarder) { result.SkippedForwarders++; continue; }
-                    if (exp.Rva == 0) continue; // hole in the export-address table
+                    if (!pe.IsExecutableRva(exp.Rva)) continue; // hole in the export-address table
                     if (module.Size != 0 && exp.Rva >= module.Size) continue;
 
                     ulong target = module.BaseAddress + exp.Rva;

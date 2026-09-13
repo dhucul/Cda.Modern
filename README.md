@@ -148,13 +148,14 @@ dependency, not to avoid the GPU.)
 
 ## Architecture
 
-Three production assemblies and one test project keep UI, native instrumentation,
+Three production assemblies and two test projects keep UI, native instrumentation,
 and managed analysis separate: `Cda.App` references `Cda.Core` and `Cda.Managed`,
-while `Cda.Core.Tests` references only `Cda.Core`. Neither library depends on the UI.
+while `Cda.Core.Tests` references only `Cda.Core` and `Cda.App.Tests` covers WPF
+state transitions. Neither production library depends on the UI.
 
 - **`Cda.Core`** — the engine. No WPF, no UI. PE parsing, the process/memory
   model, the CPU abstraction, the disassembler integration, inline-hook codegen,
-  the capture stubs + lock-free ring buffer, and the capture/launch/debug-load
+  the capture stubs + bounded ring buffer, and the capture/launch/debug-load
   sessions.
 - **`Cda.App`** — the WPF UI. Views, the call-graph and timeline visualizations,
   the theme, and `MainWindow`, which orchestrates the engine.

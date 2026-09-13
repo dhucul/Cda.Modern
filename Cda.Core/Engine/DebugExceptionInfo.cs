@@ -76,9 +76,7 @@ namespace Cda.Core.Engine
             int firstChance = Marshal.ReadInt32(evt, u + (ptr == 8 ? 152 : 80)); // dwFirstChance
 
             bool fatalEvenFirstChance =
-                code == ILLEGAL_INSTRUCTION || code == PRIV_INSTRUCTION ||
-                code == STACK_OVERFLOW || code == FAIL_FAST ||
-                code == BREAKPOINT || code == WX86_BREAKPOINT;
+                code == FAIL_FAST;
             if (firstChance != 0 && !fatalEvenFirstChance)
                 return null; // first-chance AV / divide / in-page: wait for last-chance
 

@@ -325,13 +325,14 @@ namespace Cda.Core.Engine
 
             Log?.Invoke($"{_dllName} mapped at 0x{dllBase:X}: {funcs.Count} functions, {edges.Count} call sites");
 
-            var candidates = StartupPlan.Candidates(funcs, edges, skipTop: 16, max: _candidatePool);
-            var session = CaptureSession.Start(_pid, candidates, _maxFunctions, _bufferRecords,
-                out int instrumented, out int skipped, out string? firstError);
-            Log?.Invoke($"DllMain trace: instrumented={instrumented} skipped={skipped} firstError={firstError ?? "(none)"}");
-
             var module = new ModuleInfo(_dllName, dllBase, pe.SizeOfImage, _dllPath,
                 preferredBaseAddress: pe.PreferredImageBase);
+            var candidates = StartupPlan.Candidates(funcs, edges, skipTop: 16, max: _candidatePool);
+            var session = CaptureSession.Start(_pid, candidates, _maxFunctions, _bufferRecords,
+                out int instrumented, out int skipped, out string? firstError, knownModules: new[] { module });
+            Log?.Invoke($"DllMain trace: instrumented={instrumented} skipped={skipped} firstError={firstError ?? "(none)"}");
+
+
             var ds = new TraceDataset { TimeStart = 0, TimeEnd = 1 };
             ds.Modules.Add(module);
             ds.Functions.AddRange(funcs);

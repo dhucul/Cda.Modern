@@ -214,6 +214,7 @@ namespace Cda.Core.Engine
             int pp = startPos;
             ulong lastIp = startIp;
             ulong ip = startIp; bool synced = true, justResynced = false, sawDialog = false;
+            bool evidenceLost = false;
 
             // Per-frame "last conditional executed in app code": updated on every app-range Jcc,
             // saved across a call, restored on return, so at the dialog call it holds the caller
@@ -233,7 +234,7 @@ namespace Cda.Core.Engine
                 switch (k)
                 {
                     case Pk.Psb: case Pk.Ovf: case Pk.TipPgd:             // lost/paused → resync at next PGE/FUP
-                        synced = false; tnt.Clear(); tip.Clear(); break;
+                        evidenceLost = true; synced = false; tnt.Clear(); tip.Clear(); break;
                     case Pk.TipPge:
                         ip = pip; if (!synced) { tnt.Clear(); tip.Clear(); justResynced = true; } synced = true; break;
                     case Pk.Fup:
@@ -249,8 +250,8 @@ namespace Cda.Core.Engine
                 }
                 return true;
             }
-            bool NextTnt(out bool bit) { while (tnt.Count == 0) { if (!synced || justResynced || !Pump()) { bit = false; return false; } } bit = tnt.Dequeue(); return true; }
-            bool NextTip(out ulong t) { while (tip.Count == 0) { if (!synced || justResynced || !Pump()) { t = 0; return false; } } t = tip.Dequeue(); return true; }
+            bool NextTnt(out bool bit) { while (tnt.Count == 0) { if (evidenceLost || !synced || justResynced || !Pump()) { bit = false; return false; } } bit = tnt.Dequeue(); return true; }
+            bool NextTip(out ulong t) { while (tip.Count == 0) { if (evidenceLost || !synced || justResynced || !Pump()) { t = 0; return false; } } t = tip.Dequeue(); return true; }
             bool Lost() => !synced || justResynced; // a consume failed because we lost sync — re-decode, don't fail
 
             int steps = 0, badReads = 0, invalids = 0;
@@ -284,15 +285,16 @@ namespace Cda.Core.Engine
 
             while (steps++ < MaxSteps)
             {
+                if (evidenceLost) return Fail("trace-discontinuity");
                 justResynced = false;
-                if (sawDialog) return Done(0); // dialog TIP seen while resyncing — best-effort gate
+                if (sawDialog) return Fail("dialog-observed-without-continuous-flow");
                 if (!synced) { if (!Pump()) return Fail("packets-exhausted-while-desynced"); continue; }
 
                 int n = readCode(ip, codeBuf);
-                if (n < 1) { badReads++; synced = false; tnt.Clear(); tip.Clear(); continue; }
+                if (n < 1) { badReads++; return Fail("unreadable-code"); }
                 var dec = Decoder.Create(bitness, new ByteArrayCodeReader(codeBuf, 0, n), ip, DecoderOptions.None);
                 dec.Decode(out Instruction ins);
-                if (ins.Code == Code.INVALID) { invalids++; synced = false; tnt.Clear(); tip.Clear(); continue; }
+                if (ins.Code == Code.INVALID) { invalids++; return Fail("invalid-code"); }
                 ulong next = ins.NextIP;
 
                 switch (ins.FlowControl)
@@ -343,7 +345,7 @@ namespace Cda.Core.Engine
                         {
                             // Return compression is on by default: a RET whose target the CPU's
                             // return stack predicts is one TNT bit; we mirror that stack.
-                            if (!NextTnt(out _)) { if (Lost()) continue; return Fail("tnt-exhausted@ret"); }
+                            if (!NextTnt(out bool compressed) || !compressed) { if (Lost()) continue; return Fail("unproven-compressed-return"); }
                             ip = callStack.Pop();
                             if (condStack.Count > 0) { var c = condStack.Pop(); curCondAddr = c.Item1; curCondDir = c.Item2; curCondValid = c.Item3; }
                             else curCondValid = false;
@@ -353,7 +355,7 @@ namespace Cda.Core.Engine
                             // Underflow: returning above where reconstruction began — the CPU's
                             // return stack (seeded before our anchor) is unknown to us, so the
                             // target is unrecoverable. Drop sync and resync at the next IP packet.
-                            synced = false; tnt.Clear(); tip.Clear();
+                            return Fail("return-without-known-caller");
                         }
                         break;
 

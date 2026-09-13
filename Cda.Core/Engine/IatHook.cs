@@ -58,7 +58,7 @@ namespace Cda.Core.Engine
         /// sweep reports them rather than throwing.
         /// </summary>
         public static bool TryInstall(ICodeMemory mem, ulong slot, ulong stub, bool is64,
-            out IatHook? hook, out string? skipReason)
+            out IatHook? hook, out string? skipReason, ulong? expectedTarget = null)
         {
             hook = null;
             skipReason = null;
@@ -73,6 +73,11 @@ namespace Cda.Core.Engine
             ulong original = ptr == 8
                 ? BinaryPrimitives.ReadUInt64LittleEndian(buf)
                 : BinaryPrimitives.ReadUInt32LittleEndian(buf);
+            if (expectedTarget is ulong expected && original != expected)
+            {
+                skipReason = "IAT destination changed since the capture stub was prepared.";
+                return false;
+            }
             if (original == 0)
             {
                 skipReason = "IAT slot is null (unbound import).";

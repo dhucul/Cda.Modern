@@ -65,9 +65,20 @@ namespace Cda.Core.Engine
 
             var module = _modules.Resolve(address);
             int knownFunctionBoundary = int.MaxValue;
+            if (module == null)
+            {
+                reason = "No module owns this native entry; use authoritative JIT discovery for managed code.";
+                return false;
+            }
             if (module != null)
             {
                 var entries = GetModuleEntries(module);
+                ulong candidateRva = address - module.BaseAddress;
+                if (entries.Image == null || candidateRva > uint.MaxValue || !entries.Image.IsExecutableRva((uint)candidateRva))
+                {
+                    reason = "Entry is not in a readable executable image section.";
+                    return false;
+                }
                 if (entries.HasFunctionTable)
                 {
                     ulong rva64 = address - module.BaseAddress;
@@ -125,6 +136,7 @@ namespace Cda.Core.Engine
                 byte[] header = new byte[0x1000];
                 if (_memory.ReadMemory(module.BaseAddress, header) < 0x200) return result;
                 var pe = PeImage.FromMappedImage(header, module.BaseAddress);
+                result.Image = pe;
                 if (!_x64 || !pe.Is64Bit) return result;
 
                 var (pdataRva, pdataSize) = pe.GetDirectory(PeImage.DataDirectory.Exception);
@@ -263,6 +275,7 @@ namespace Cda.Core.Engine
 
         private sealed class ModuleEntries
         {
+            public PeImage? Image;
             public bool HasFunctionTable;
             public Dictionary<uint, uint> Extent = new(); // entry RVA -> byte extent
             private uint[] _sortedBegins = Array.Empty<uint>();

@@ -173,6 +173,18 @@ namespace Cda.Core.Pe
             return true;
         }
 
+        public bool IsExecutableRva(uint rva)
+        {
+            if (rva >= SizeOfImage) return false;
+            foreach (var section in _sections)
+            {
+                ulong length = section.VirtualSize != 0 ? section.VirtualSize : section.RawSize;
+                if ((section.Characteristics & 0x20000000) != 0 && rva >= section.VirtualAddress &&
+                    (ulong)rva - section.VirtualAddress < length) return true;
+            }
+            return false;
+        }
+
         private int RvaToOffset(uint rva)
         {
             if (_mapped)

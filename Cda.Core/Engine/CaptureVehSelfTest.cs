@@ -21,7 +21,7 @@ namespace Cda.Core.Engine
 
         private const int ContextRspOffset = 0x98; // CONTEXT.Rsp on x64
 
-        public static string Run()
+        public static unsafe string Run()
         {
             if (!Environment.Is64BitProcess)
                 return "SKIP (x86: return-address redirection doesn't disturb chain-based SEH; no handler needed).";
@@ -33,23 +33,25 @@ namespace Cda.Core.Engine
             // return-stub address (what the entry stub would have written there).
             const ulong redirected = 0x1111_2222_3333_4444;
             const ulong origA = 0xAAAA_BBBB_CCCC_DDDD;
-            ulong slotA = mem.Allocate(8, executable: false);
+            ulong* slots = stackalloc ulong[1];
+            ulong slotA = (ulong)slots;
             WriteU64(mem, slotA, redirected);
 
             ulong faultRsp = slotA - 0x100;         // slotA is 0x100 above the fault → in range
             ulong belowSlot = faultRsp - 0x100000;  // below the fault → must be skipped (never written)
-            ulong aboveSlot = faultRsp + (ulong)scan + 0x1000; // beyond the scan → must be skipped
+            ulong aboveSlot = ulong.MaxValue - 8; // beyond the scan → must be skipped
 
             // Three contexts, all busy: A in range, B below, C above.
             ulong ctxA = MakeCtx(mem, origA, slotA);
-            ulong ctxB = MakeCtx(mem, 0xB0, belowSlot);
+            ulong ctxB = MakeCtx(mem, 0xB0, slotA);
+            WriteU64(mem, ctxB + (uint)CaptureStub.CtxThreadId, CurrentThreadId() + 1u);
             ulong ctxC = MakeCtx(mem, 0xC0, aboveSlot);
 
             // Registry: u64 count, then the ctx addresses.
             ulong registry = mem.Allocate(8 + 3 * 8, executable: false);
             WriteU64(mem, registry, 3);
-            WriteU64(mem, registry + 8, ctxA);
-            WriteU64(mem, registry + 16, ctxB);
+            WriteU64(mem, registry + 8, ctxB);
+            WriteU64(mem, registry + 16, ctxA);
             WriteU64(mem, registry + 24, ctxC);
 
             ulong veh = mem.Allocate(512, executable: true);
@@ -82,12 +84,17 @@ namespace Cda.Core.Engine
             return "PASS (x64): VEH restored the in-range redirected return, released it, and skipped out-of-range slots.";
         }
 
+        [DllImport("kernel32.dll", EntryPoint = "GetCurrentThreadId")]
+        private static extern uint CurrentThreadId();
+
         private static ulong MakeCtx(LocalCodeMemory mem, ulong origRet, ulong slotAddr)
         {
             ulong ctx = mem.Allocate(CaptureStub.ReturnContextSize, executable: false);
             WriteU32(mem, ctx + (uint)CaptureStub.CtxBusy, 1);
             WriteU64(mem, ctx + (uint)CaptureStub.CtxOrigRet, origRet);
             WriteU64(mem, ctx + (uint)CaptureStub.CtxSlotAddr, slotAddr);
+            WriteU64(mem, ctx + (uint)CaptureStub.CtxThreadId, CurrentThreadId());
+            WriteU64(mem, ctx + (uint)CaptureStub.CtxRedirect, 0x1111_2222_3333_4444);
             return ctx;
         }
 

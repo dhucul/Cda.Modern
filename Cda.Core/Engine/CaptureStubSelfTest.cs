@@ -39,7 +39,7 @@ namespace Cda.Core.Engine
             mem.Write(func, code);
             mem.Flush(func, code.Length);
 
-            ulong stub = mem.Allocate(512, executable: true);
+            ulong stub = mem.Allocate(CaptureStub.MaxCodeBytes, executable: true);
 
             InlineHook hook;
             try { hook = InlineHook.Install(arch, mem, func, stub); }
@@ -56,7 +56,7 @@ namespace Cda.Core.Engine
             }
             catch (Exception ex) { return "FAIL: stub assembly — " + ex.Message; }
 
-            if (stubBytes.Length > 512) return $"FAIL: stub too large ({stubBytes.Length} bytes).";
+            if (stubBytes.Length > CaptureStub.MaxCodeBytes) return $"FAIL: stub too large ({stubBytes.Length} bytes).";
             mem.Write(stub, stubBytes);
             mem.Flush(stub, stubBytes.Length);
 

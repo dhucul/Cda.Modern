@@ -174,6 +174,7 @@ namespace Cda.Core.Engine
         /// <summary>Raised (on the loop thread) when a dialog's gating branch is confirmed
         /// at runtime. The subscriber marshals it to the UI to upgrade the dialog row.</summary>
         public event Action<DialogBranchConfirmer.Confirmation>? BranchConfirmed;
+        public event Action<ulong>? ProbeExpired;
 
         /// <summary>
         /// (Dialogs mode, UI/poll thread) Ask the loop to confirm which of <paramref name="candidates"/>
@@ -554,6 +555,11 @@ namespace Cda.Core.Engine
             {
                 if (!_confirmer.IsResolved(_armedCallSiteKey)) return;
                 DisarmProbeAllThreads();
+                if (!_confirmer.IsConfirmed(_armedCallSiteKey))
+                {
+                    _confirmer.Forget(_armedCallSiteKey);
+                    ProbeExpired?.Invoke(_armedCallSiteKey);
+                }
                 _armedProbeAddrs = Array.Empty<ulong>();
                 _armedProbeMask = 0;
             }
