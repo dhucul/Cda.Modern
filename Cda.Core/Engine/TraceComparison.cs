@@ -218,8 +218,8 @@ namespace Cda.Core.Engine
             var sideB = Tally(b);
 
             // Index B for the two-phase join.
-            var bByRva = new Dictionary<string, List<Side>>(sideB.Count);
-            var bByName = new Dictionary<string, List<Side>>(sideB.Count);
+            var bByRva = new Dictionary<string, Queue<Side>>(sideB.Count);
+            var bByName = new Dictionary<string, Queue<Side>>(sideB.Count);
             foreach (var s in sideB)
             {
                 AddIndex(bByRva, s.RvaKey, s);
@@ -297,21 +297,20 @@ namespace Cda.Core.Engine
         }
 
         private static void AddIndex(
-            Dictionary<string, List<Side>> index, string key, Side value)
+            Dictionary<string, Queue<Side>> index, string key, Side value)
         {
             if (!index.TryGetValue(key, out var values))
             {
-                values = new List<Side>();
+                values = new Queue<Side>();
                 index[key] = values;
             }
-            values.Add(value);
+            values.Enqueue(value);
         }
 
-        private static Side? FirstUnpaired(List<Side> values, HashSet<Side> paired)
+        private static Side? FirstUnpaired(Queue<Side> values, HashSet<Side> paired)
         {
-            foreach (var value in values)
-                if (!paired.Contains(value))
-                    return value;
+            while (values.TryDequeue(out var value))
+                if (!paired.Contains(value)) return value;
             return null;
         }
 
@@ -568,8 +567,17 @@ namespace Cda.Core.Engine
 
         private static List<StringArgDiff> CompareStringArgs(TraceDataset a, TraceDataset b, TraceComparisonResult result)
         {
-            var tA = TallyStringArgs(a);
-            var tB = TallyStringArgs(b);
+            var keysA = new Dictionary<ulong, string>();
+            var keysB = new Dictionary<ulong, string>();
+            for (int i = 0; i < result.Functions.Count; i++)
+            {
+                var function = result.Functions[i];
+                string key = "#function:" + i;
+                if (function.Status != TraceDiffStatus.OnlyB) keysA[function.AddressA] = key;
+                if (function.Status != TraceDiffStatus.OnlyA) keysB[function.AddressB] = key;
+            }
+            var tA = TallyStringArgs(a, keysA);
+            var tB = TallyStringArgs(b, keysB);
 
             var keys = new HashSet<string>(tA.Keys);
             keys.UnionWith(tB.Keys);
@@ -675,7 +683,7 @@ namespace Cda.Core.Engine
         // (host-side enrichment), tallied by value then by callee identity. A record may
         // carry several string args; each occurrence counts once, attributed to that
         // record's callee (the hooked function it was passed to).
-        private static Dictionary<string, Dictionary<string, SiteAgg>> TallyStringArgs(TraceDataset ds)
+        private static Dictionary<string, Dictionary<string, SiteAgg>> TallyStringArgs(TraceDataset ds, Dictionary<ulong, string> functionKeys)
         {
             var map = new ModuleMap(ds.Modules);
             var byAddr = new Dictionary<ulong, TracedFunction>();
@@ -685,19 +693,20 @@ namespace Cda.Core.Engine
             foreach (var r in ds.Records)
             {
                 var derefs = r.Dereferences;
-                if (derefs == null) continue;
+                if (derefs == null || derefs.Length == 0) continue;
 
                 var id = Identify(map, byAddr, r.Destination); // the callee that received the args
+                string key = functionKeys.GetValueOrDefault(r.Destination, id.rvaKey);
                 foreach (var deref in derefs)
                 {
                     string? s = deref.AsString();
                     if (string.IsNullOrEmpty(s)) continue;
 
                     if (!d.TryGetValue(s, out var sites)) { sites = new(); d[s] = sites; }
-                    if (!sites.TryGetValue(id.rvaKey, out var agg))
+                    if (!sites.TryGetValue(key, out var agg))
                     {
                         agg = new SiteAgg { Label = id.label, Module = id.module, Address = r.Destination };
-                        sites[id.rvaKey] = agg;
+                        sites[key] = agg;
                     }
                     agg.Count++;
                 }

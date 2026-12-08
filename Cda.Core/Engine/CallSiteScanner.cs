@@ -325,22 +325,20 @@ namespace Cda.Core.Engine
                 return available != 0;
             }
 
-            uint firstSection = pe.Sections.Count > 0
-                ? pe.Sections[0].VirtualAddress
-                : pe.SizeOfImage;
-            if (rva < firstSection)
+            uint headerEnd = pe.SizeOfHeaders;
+            if (rva < headerEnd)
             {
                 if (fileBacked)
                 {
                     address = rva;
                     if (address >= fileLength) goto Failed;
-                    available = Math.Min((ulong)firstSection - rva, fileLength - address);
+                    available = Math.Min((ulong)headerEnd - rva, fileLength - address);
                 }
                 else
                 {
                     if (rva >= pe.SizeOfImage || imageBase + rva < imageBase) goto Failed;
                     address = imageBase + rva;
-                    available = Math.Min((ulong)firstSection - rva,
+                    available = Math.Min((ulong)headerEnd - rva,
                         (ulong)pe.SizeOfImage - rva);
                 }
                 return available != 0;

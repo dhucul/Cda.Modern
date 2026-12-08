@@ -57,7 +57,6 @@ namespace Cda.Core.Engine
     {
         private const uint IMAGE_SCN_MEM_EXECUTE = 0x20000000;
         private const int MaxSectionBytes = 32 * 1024 * 1024;
-        private const int Chunk = 0x10000; // read mapped sections in pages so one bad page skips only itself
 
         /// <summary>
         /// Extract strings from an on-disk <paramref name="file"/> image and
@@ -207,7 +206,7 @@ namespace Cda.Core.Engine
             if (memory.ReadMemory(secVa, whole) == len)
                 return !onChunk(whole, len, secVa);
 
-            byte[] buf = new byte[Chunk];
+            int pageSize = Environment.SystemPageSize;
             int runStart = -1;
             int runEnd = 0;
 
@@ -223,26 +222,24 @@ namespace Cda.Core.Engine
                 return stop;
             }
 
-            for (int off = 0; off < len; off += Chunk)
+            for (int off = 0; off < len;)
             {
-                int clen = Math.Min(Chunk, len - off);
                 ulong chunkVa = secVa + (ulong)off;
+                int pageRemaining = pageSize - (int)(chunkVa % (ulong)pageSize);
+                int clen = Math.Min(pageRemaining, len - off);
                 if (chunkVa >= moduleEnd) break;
-                int read = memory.ReadMemory(chunkVa, buf.AsSpan(0, clen));
+                int read = memory.ReadMemory(chunkVa, whole.AsSpan(off, clen));
                 if (read <= 0)
                 {
                     if (FlushRun()) return false;
+                    off += clen;
                     continue;
                 }
 
                 if (runStart >= 0 && off != runEnd && FlushRun()) return false;
                 if (runStart < 0) runStart = off;
-                Array.Copy(buf, 0, whole, off, read);
-                runEnd = off + read;
-
-                // A partial read establishes an actual unreadable gap. Emit the
-                // readable prefix now; the next chunk starts a new decode/string run.
-                if (read < clen && FlushRun()) return false;
+                off += read;
+                runEnd = off;
             }
             if (FlushRun()) return false;
             return true;

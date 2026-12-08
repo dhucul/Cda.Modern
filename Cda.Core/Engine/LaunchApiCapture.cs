@@ -392,6 +392,9 @@ namespace Cda.Core.Engine
                             if ((exCode == NativeMethods.EXCEPTION_SINGLE_STEP ||
                                  exCode == NativeMethods.STATUS_WX86_SINGLE_STEP) && HandleProbeHit(evtTid))
                             {
+                                // Retire a completed probe while this event still holds the target.
+                                // Continuing first lets a hot branch raise another hit on the old slot.
+                                UpdateArmedProbes();
                                 cont = NativeMethods.DBG_CONTINUE;
                                 break;
                             }
@@ -545,6 +548,11 @@ namespace Cda.Core.Engine
                 _drPending.Enqueue((req.Key, req.Candidates));
             }
 
+            UpdateArmedProbes();
+        }
+
+        private void UpdateArmedProbes()
+        {
             // 2a. PT active: (re)arm the API-entry watches for fresh reads (see ServiceApiWatch).
             if (_pt != null && _apiWatch.Count > 0) { ServiceApiWatch(); return; }
             if (_pt != null) ServiceApiWatch();
@@ -773,8 +781,8 @@ namespace Cda.Core.Engine
             finally { NativeMethods.CloseHandle(h); }
         }
 
-        // Arm the current probe addresses on every existing thread. The target is live here
-        // (between debug events), so each thread is briefly suspended for the context swap.
+        // Timeout servicing can also reach this path with the target running, so suspend
+        // each thread while changing its context and balance that suspension afterwards.
         private void ArmProbeAllThreads()
         {
             ForEachThread((h, tid) =>

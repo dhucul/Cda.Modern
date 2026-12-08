@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 
 namespace Cda.Core.Model
 {
@@ -58,6 +60,19 @@ namespace Cda.Core.Model
 
         /// <summary>A string/pointer dereference of the return value, if it resolved to one.</summary>
         public Dereference? ReturnDereference;
+
+        // Equal timestamps keep the input (capture or archive) sequence.
+        public static void SortByTime(List<CallRecord> records)
+        {
+            for (int i = 1; i < records.Count; i++)
+            {
+                if (records[i - 1].Time.CompareTo(records[i].Time) <= 0) continue;
+                var ordered = records.OrderBy(record => record.Time).ToArray();
+                records.Clear();
+                records.AddRange(ordered);
+                return;
+            }
+        }
 
         public CallRecord() { }
 

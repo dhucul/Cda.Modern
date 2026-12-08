@@ -101,10 +101,7 @@ namespace Cda.Managed
                 try
                 {
                     name = md.GetString(m.Name);
-                    var td = md.GetTypeDefinition(m.GetDeclaringType());
-                    string ns = md.GetString(td.Namespace);
-                    string tn = md.GetString(td.Name);
-                    typeName = ns.Length > 0 ? ns + "." + tn : tn;
+                    typeName = DeclaringTypeName(md, m.GetDeclaringType());
                 }
                 catch { continue; }
 
@@ -124,6 +121,28 @@ namespace Cda.Managed
                 int c = string.CompareOrdinal(a.TypeName, b.TypeName);
                 return c != 0 ? c : string.CompareOrdinal(a.Name, b.Name);
             });
+        }
+
+        private static string DeclaringTypeName(MetadataReader md, TypeDefinitionHandle handle)
+        {
+            var type = md.GetTypeDefinition(handle);
+            string name = md.GetString(type.Name);
+            if (type.IsNested)
+            {
+                var parts = new Stack<string>();
+                var seen = new HashSet<TypeDefinitionHandle>();
+                while (type.IsNested)
+                {
+                    if (!seen.Add(handle)) throw new BadImageFormatException("Cycle in nested types.");
+                    parts.Push(name);
+                    handle = type.GetDeclaringType();
+                    type = md.GetTypeDefinition(handle);
+                    name = md.GetString(type.Name);
+                }
+                name += "+" + string.Join("+", parts);
+            }
+            string ns = md.GetString(type.Namespace);
+            return ns.Length == 0 ? name : ns + "." + name;
         }
 
         private void EnumerateResources(MetadataReader md)
@@ -173,13 +192,8 @@ namespace Cda.Managed
                 if (!r.Implementation.IsNil || md.GetString(r.Name) != name) continue;
                 try
                 {
-                    var (block, ok) = ResourceBlock();
-                    if (!ok) return null;
-                    var lenReader = block.GetReader((int)r.Offset, 4);
-                    int len = lenReader.ReadInt32();
-                    if (len < 0) return null;
-                    var dataReader = block.GetReader((int)r.Offset + 4, len);
-                    return dataReader.ReadBytes(len);
+                    if (!TryResourceData(r, out var reader)) return null;
+                    return reader.ReadBytes(reader.RemainingBytes);
                 }
                 catch { return null; }
             }
@@ -190,20 +204,26 @@ namespace Cda.Managed
         {
             try
             {
-                var (block, ok) = ResourceBlock();
-                if (!ok) return 0;
-                var reader = block.GetReader((int)r.Offset, 4);
-                return reader.ReadInt32();
+                return TryResourceData(r, out var reader) ? reader.RemainingBytes : 0;
             }
             catch { return 0; }
         }
 
-        private (PEMemoryBlock Block, bool Ok) ResourceBlock()
+        private bool TryResourceData(ManifestResource resource, out BlobReader reader)
         {
-            var corHeader = _peFile.Reader.PEHeaders.CorHeader;
-            int rva = corHeader?.ResourcesDirectory.RelativeVirtualAddress ?? 0;
-            if (rva == 0) return (default, false);
-            return (_peFile.Reader.GetSectionData(rva), true);
+            reader = default;
+            var directory = _peFile.Reader.PEHeaders.CorHeader?.ResourcesDirectory;
+            if (directory == null || directory.Value.RelativeVirtualAddress == 0) return false;
+            var block = _peFile.Reader.GetSectionData(directory.Value.RelativeVirtualAddress);
+            int size = directory.Value.Size;
+            if (size < sizeof(int) || size > block.Length ||
+                resource.Offset < 0 || resource.Offset > size - sizeof(int)) return false;
+            int start = (int)resource.Offset;
+            int length = block.GetReader(start, sizeof(int)).ReadInt32();
+            start += sizeof(int);
+            if (length < 0 || length > size - start) return false;
+            reader = block.GetReader(start, length);
+            return true;
         }
 
         public void Dispose() => _peFile.Dispose();

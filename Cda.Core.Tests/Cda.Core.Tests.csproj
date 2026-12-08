@@ -20,6 +20,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Update="Fixtures\RapidBreakpoints.exe" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="..\Cda.Core\Cda.Core.csproj" />
   </ItemGroup>
 

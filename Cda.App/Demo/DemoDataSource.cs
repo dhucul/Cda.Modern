@@ -114,7 +114,7 @@ namespace Cda.App.Demo
                 data.Records.Add(rec);
             }
 
-            data.Records.Sort((a, b) => a.Time.CompareTo(b.Time));
+            CallRecord.SortByTime(data.Records);
             return data;
         }
 

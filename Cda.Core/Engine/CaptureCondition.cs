@@ -68,6 +68,15 @@ namespace Cda.Core.Engine
             clause = (_, __) => true;
             error = null;
 
+            if (token.Equals("name~", StringComparison.OrdinalIgnoreCase) ||
+                token.Equals("name!~", StringComparison.OrdinalIgnoreCase) ||
+                token.Equals("str~", StringComparison.OrdinalIgnoreCase) ||
+                token.Equals("str!~", StringComparison.OrdinalIgnoreCase))
+            {
+                error = "missing search text in: " + token;
+                return false;
+            }
+
             if (token.StartsWith("name!~", StringComparison.OrdinalIgnoreCase))
             { string t = token.Substring(6); clause = (r, nm) => !NameContains(r, nm, t); return true; }
             if (token.StartsWith("name~", StringComparison.OrdinalIgnoreCase))

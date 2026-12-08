@@ -232,7 +232,7 @@ namespace Cda.Core.Engine
             foreach (var record in ds.Records)
                 if (!record.IsReturn) counts[record.Destination] = counts.GetValueOrDefault(record.Destination) + 1;
             foreach (var function in ds.Functions) function.CallCount = counts.GetValueOrDefault(function.Address);
-            ds.Records.Sort((a, b) => a.Time.CompareTo(b.Time));
+            CallRecord.SortByTime(ds.Records);
             return ds;
         }
 

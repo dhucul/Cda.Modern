@@ -21,6 +21,7 @@ namespace Cda.Core.Process
     public sealed class TargetProcess : IMemoryEditor, IDisposable
     {
         private IntPtr _handle;
+        private readonly object _handleGate = new();
 
         /// <summary>Raw process handle, for engine-internal memory operations.</summary>
         internal IntPtr Handle => _handle;
@@ -119,17 +120,22 @@ namespace Cda.Core.Process
                     NativeMethods.IMAGE_FILE_MACHINE_ARM64 => PeMachineKind.Arm64,
                     _ => PeMachineKind.Unknown,
                 };
-                Is64Bit = TargetMachine is PeMachineKind.X64 or PeMachineKind.Arm64;
+                if (TargetMachine is not (PeMachineKind.X64 or PeMachineKind.X86))
+                    throw new NotSupportedException($"Unsupported native target machine 0x{machine:X4}.");
+                Is64Bit = TargetMachine == PeMachineKind.X64;
             }
             else
             {
-                // Fall back to the host bitness if the query is unavailable.
-                Is64Bit = IntPtr.Size == 8;
-                TargetMachine = Is64Bit ? PeMachineKind.X64 : PeMachineKind.X86;
+                throw new InvalidOperationException($"Could not determine target architecture (error {Marshal.GetLastWin32Error()}).");
             }
         }
 
         public int ReadMemory(ulong address, Span<byte> buffer)
+        {
+            lock (_handleGate) return ReadMemoryLocked(address, buffer);
+        }
+
+        private int ReadMemoryLocked(ulong address, Span<byte> buffer)
         {
             if (_handle == IntPtr.Zero || buffer.Length == 0) return 0;
             byte[] tmp = new byte[buffer.Length];
@@ -152,6 +158,11 @@ namespace Cda.Core.Process
 
         /// <summary>Enumerate loaded modules (both 32- and 64-bit) as <see cref="ModuleInfo"/>.</summary>
         public List<ModuleInfo> EnumerateModules()
+        {
+            lock (_handleGate) return EnumerateModulesLocked();
+        }
+
+        private List<ModuleInfo> EnumerateModulesLocked()
         {
             var result = new List<ModuleInfo>();
             uint needed;
@@ -240,8 +251,11 @@ namespace Cda.Core.Process
 
         public void Dispose()
         {
-            IntPtr handle = System.Threading.Interlocked.Exchange(ref _handle, IntPtr.Zero);
-            if (handle != IntPtr.Zero) NativeMethods.CloseHandle(handle);
+            lock (_handleGate)
+            {
+                IntPtr handle = System.Threading.Interlocked.Exchange(ref _handle, IntPtr.Zero);
+                if (handle != IntPtr.Zero) NativeMethods.CloseHandle(handle);
+            }
             GC.SuppressFinalize(this);
         }
 

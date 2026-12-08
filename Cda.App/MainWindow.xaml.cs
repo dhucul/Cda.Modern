@@ -543,6 +543,7 @@ namespace Cda.App
             // and stop the hex view from reading a process we're about to drop.
             _session?.Dispose();
             _session = null;
+            SetManaged(null);
             ResetTargetRecords();
             Hex.SetSource(null);
             Disasm.SetSource(null);
@@ -577,6 +578,7 @@ namespace Cda.App
                     var pe = await Task.Run(() => ProbePeHeader(path));
                     if (targetGeneration != _targetGeneration)
                         return;
+                    RequireNativeDecoder(pe);
                     bool is64 = pe.Is64Bit;
 
                     // Discover on a worker, reading through a short-lived mapped source
@@ -711,13 +713,7 @@ namespace Cda.App
             {
                 long len = fs.Length;
                 bytes = new byte[len];
-                int total = 0;
-                while (total < len)
-                {
-                    int n = fs.Read(bytes, total, (int)Math.Min(len - total, int.MaxValue));
-                    if (n == 0) break;
-                    total += n;
-                }
+                fs.ReadExactly(bytes);
             }
 
             var pe = PeImage.FromFile(bytes);
@@ -747,6 +743,7 @@ namespace Cda.App
             // Discover functions two ways: the export table (named) and a static
             // scan of the code sections for direct-call targets. An EXE typically
             // exports nothing, so the scan is what populates the list for it.
+            RequireNativeDecoder(pe);
             var arch = CpuArchitectures.For(pe.Is64Bit);
             var discovered = new List<TracedFunction>();
             var edges = new List<(ulong Site, ulong Target)>();
@@ -777,27 +774,19 @@ namespace Cda.App
             return (pe, module, ds, exportCount, imports, (ManagedImage?)null);
         }
 
-        // Cheap PE header parse from just a prefix — used for very large files we
-        // deliberately don't read or scan in full. A small prefix holds the DOS
-        // header, PE header, optional header, and section table for any real binary,
-        // which is everything the static section scan needs (bitness, preferred base,
-        // SizeOfImage, and each section's raw offset/size). The returned PeImage is
-        // header-only: its section *body* bytes are NOT in the buffer, so callers must
-        // not read exports/imports/section data off it — only its metadata.
+        private static void RequireNativeDecoder(PeImage pe)
+        {
+            if ((pe.Machine == PeMachine.I386 && !pe.Is64Bit) ||
+                (pe.Machine == PeMachine.Amd64 && pe.Is64Bit)) return;
+            throw new NotSupportedException($"No native decoder for PE machine 0x{(ushort)pe.Machine:X4} with this optional header.");
+        }
+
+        // Read the declared PE headers and section table independently of section data.
         private static PeImage ProbePeHeader(string path)
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
                                           FileShare.ReadWrite | FileShare.Delete);
-            int want = (int)Math.Min(fs.Length, 64 * 1024);
-            byte[] head = new byte[want];
-            int total = 0;
-            while (total < want)
-            {
-                int n = fs.Read(head, total, want - total);
-                if (n == 0) break;
-                total += n;
-            }
-            return PeImage.FromFile(head);
+            return PeImage.FromFileHeaders(fs);
         }
 
         private static string FormatSize(long bytes)
@@ -1741,6 +1730,7 @@ namespace Cda.App
             Disasm.SetSource(null);
             ResetTargetRecords();
             ResetRunawayTracking();
+            SetManaged(null);
             ClearStringsTab(); // armed once the target is running (deferred until the tab is opened)
             _maxCursorSeen = 0;
             _captureFocus = 0;
@@ -2454,6 +2444,7 @@ namespace Cda.App
             _apiCaptureMode = false;
             _offlineTrace = false;
             _childView = false;
+            SetManaged(null);
             ClearStringsTab(); // DLL-at-load capture doesn't mine the strings tab
 
             var worker = new DebugLoadCapture(hostPath, commandLine, targetDll,
@@ -2625,6 +2616,7 @@ namespace Cda.App
             // Fresh multi-target state for this run; reveal the target picker.
             ResetChildTargets();
             ChildTargetPanel.Visibility = Visibility.Visible;
+            SetManaged(null);
             ClearStringsTab(); // per-process tree capture doesn't drive the strings tab
 
             string path = dlg.FileName;
@@ -3644,6 +3636,7 @@ namespace Cda.App
             _apiCaptureMode = false;
             _offlineTrace = false;
             _childView = false;
+            SetManaged(null);
             ClearStringsTab(); // this mode traces the OS surface, not the image's strings
             _confirmedBranches.Clear();
             _probeRequested.Clear();
@@ -5753,7 +5746,7 @@ namespace Cda.App
             {
                 if (records[i - 1].Time.CompareTo(records[i].Time) <= 0) continue;
                 ordered = new List<CallRecord>(records);
-                ordered.Sort(static (a, b) => a.Time.CompareTo(b.Time));
+                CallRecord.SortByTime(ordered);
                 break;
             }
 
@@ -6605,6 +6598,7 @@ namespace Cda.App
             _apiCaptureMode = false;
             _offlineTrace = true;
             _childView = false;
+            SetManaged(null);
             ClearStringsTab(); // a saved trace carries no image to mine strings from
             _is64 = true; // bitness isn't stored; addresses are absolute regardless
             _moduleMap = new ModuleMap(ds.Modules);
@@ -6971,6 +6965,7 @@ namespace Cda.App
             DisposeCapture(_capture);
             RetryFailedCaptureCleanup();
             _session?.Dispose();
+            SetManaged(null);
             DisposeFileMap();
 
             // Best-effort sweep of the fixed-base (ASLR-stripped) copies written this

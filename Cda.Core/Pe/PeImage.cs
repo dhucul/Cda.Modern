@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 
 namespace Cda.Core.Pe
@@ -69,6 +70,8 @@ namespace Cda.Core.Pe
         private readonly (uint Rva, uint Size)[] _dirs = new (uint, uint)[16];
 
         private int _optionalHeaderOffset;
+        internal uint SizeOfHeaders { get; private set; }
+        private long? _headerOnlyFileLength;
 
         public enum DataDirectory { Export = 0, Import = 1, Resource = 2, Exception = 3, BaseReloc = 5, Debug = 6, Iat = 12, ComDescriptor = 14 }
 
@@ -96,6 +99,37 @@ namespace Cda.Core.Pe
             img.Parse();
             img.ActualBase = img.PreferredImageBase;
             return img;
+        }
+
+        /// <summary>Read the complete PE headers while keeping section bodies on disk.</summary>
+        public static PeImage FromFileHeaders(Stream file)
+        {
+            long length = file.Length;
+            file.Position = 0;
+            Span<byte> dos = stackalloc byte[64];
+            file.ReadExactly(dos);
+            if (BinaryPrimitives.ReadUInt16LittleEndian(dos) != 0x5A4D)
+                throw new BadImageFormatException("Missing MZ signature.");
+            int peOffset = BinaryPrimitives.ReadInt32LittleEndian(dos[0x3C..]);
+            if (peOffset <= 0 || peOffset > length - 24)
+                throw new BadImageFormatException("Invalid PE header offset.");
+            file.Position = peOffset;
+            Span<byte> coff = stackalloc byte[24];
+            file.ReadExactly(coff);
+            if (BinaryPrimitives.ReadUInt32LittleEndian(coff) != 0x4550)
+                throw new BadImageFormatException("Missing PE signature.");
+            int sections = BinaryPrimitives.ReadUInt16LittleEndian(coff[6..]);
+            int optional = BinaryPrimitives.ReadUInt16LittleEndian(coff[20..]);
+            int remaining = optional + sections * 40;
+            if (remaining > length - file.Position)
+                throw new BadImageFormatException("Truncated PE headers.");
+            byte[] header = new byte[24 + remaining];
+            coff.CopyTo(header);
+            file.ReadExactly(header.AsSpan(24));
+            var image = new PeImage(header, mapped: false, actualBase: 0) { _headerOnlyFileLength = length };
+            image.ParseNtHeaders(0);
+            image.ActualBase = image.PreferredImageBase;
+            return image;
         }
 
         /// <summary>Parse an image already mapped into memory at <paramref name="baseAddress"/>.</summary>
@@ -167,9 +201,9 @@ namespace Cda.Core.Pe
             if (va < ActualBase) return false;
             ulong delta = va - ActualBase;
             if (delta > uint.MaxValue) return false;
-            int o = RvaToOffset((uint)delta);
-            if (o < 0) return false;
-            offset = (uint)o;
+            long raw = MapRva((uint)delta, _headerOnlyFileLength ?? _data.LongLength);
+            if (raw < 0 || raw > uint.MaxValue) return false;
+            offset = (uint)raw;
             return true;
         }
 
@@ -187,8 +221,14 @@ namespace Cda.Core.Pe
 
         private int RvaToOffset(uint rva)
         {
-            if (_mapped)
-                return rva < (ulong)_data.Length && rva <= int.MaxValue ? (int)rva : -1;
+            if (_headerOnlyFileLength.HasValue) return -1;
+            long offset = MapRva(rva, _data.LongLength);
+            return offset >= 0 && offset <= int.MaxValue ? (int)offset : -1;
+        }
+
+        private long MapRva(uint rva, long length)
+        {
+            if (_mapped) return rva < (ulong)length ? (long)rva : -1;
 
             foreach (var s in _sections)
             {
@@ -199,12 +239,12 @@ namespace Cda.Core.Pe
                 ulong delta = (ulong)rva - s.VirtualAddress;
                 if (delta >= s.RawSize) return -1; // virtual zero-fill has no file backing
                 ulong raw = (ulong)s.RawPointer + delta;
-                return raw < (ulong)_data.Length && raw <= int.MaxValue ? (int)raw : -1;
+                return raw < (ulong)length ? (long)raw : -1;
             }
             // Headers region (rva below first section) maps 1:1 in the file too.
-            if (rva < (_sections.Count > 0 ? _sections[0].VirtualAddress : SizeOfImage) &&
-                rva < (ulong)_data.Length && rva <= int.MaxValue)
-                return (int)rva;
+            if (rva < SizeOfHeaders &&
+                rva < (ulong)length)
+                return rva;
             return -1;
         }
 
@@ -223,6 +263,11 @@ namespace Cda.Core.Pe
             if (peOff <= 0 || peOff > _data.Length - 24 || U32(peOff) != 0x00004550) // 'PE\0\0'
                 throw new BadImageFormatException("Missing PE signature.");
 
+            ParseNtHeaders(peOff);
+        }
+
+        private void ParseNtHeaders(int peOff)
+        {
             int coff = peOff + 4;
             Machine = (PeMachine)U16(coff);
             ushort numSections = U16(coff + 2);
@@ -242,6 +287,7 @@ namespace Cda.Core.Pe
                 throw new BadImageFormatException("Optional header is too small.");
 
             EntryPointRva = U32(_optionalHeaderOffset + 16);
+            SizeOfHeaders = U32(_optionalHeaderOffset + 60);
 
             int dirCountOffset;
             if (Is64Bit)
@@ -266,6 +312,8 @@ namespace Cda.Core.Pe
             }
 
             int secOff = _optionalHeaderOffset + optSize;
+            if (!_mapped && !HasRange(secOff, (long)numSections * 40))
+                throw new BadImageFormatException("Truncated PE section table.");
             for (int i = 0; i < numSections; i++)
             {
                 long sectionOffset = (long)secOff + (long)i * 40;

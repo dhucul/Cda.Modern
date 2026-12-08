@@ -247,7 +247,7 @@ namespace Cda.App.Model
         /// </summary>
         public void SetRecords(List<CallRecord> records)
         {
-            records.Sort((a, b) => a.Time.CompareTo(b.Time));
+            CallRecord.SortByTime(records);
             _records = records;
 
             foreach (int n in _activeNodes) _nodes[n].Active = false;

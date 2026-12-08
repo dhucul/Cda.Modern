@@ -19,6 +19,7 @@ namespace Cda.App.UI
         private List<ProcessEntry> _all = new();
         private ICollectionView? _view;
         private string _filter = "";
+        private int _refreshGeneration;
 
         public int SelectedPid { get; private set; } = -1;
         public ProcessEntry? SelectedEntry { get; private set; }
@@ -31,8 +32,11 @@ namespace Cda.App.UI
 
         private async Task ReloadAsync()
         {
+            int generation = ++_refreshGeneration;
             List.ItemsSource = null;
-            _all = await Task.Run(ProcessList.Enumerate);
+            var entries = await Task.Run(ProcessList.Enumerate);
+            if (generation != _refreshGeneration) return;
+            _all = entries;
             _view = CollectionViewSource.GetDefaultView(_all);
             _view.Filter = o =>
             {

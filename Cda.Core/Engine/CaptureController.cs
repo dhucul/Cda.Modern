@@ -115,7 +115,7 @@ namespace Cda.Core.Engine
             IReadOnlyList<ModuleInfo>? modules, IReadOnlyList<TracedFunction>? functions,
             List<CallRecord> records)
         {
-            records.Sort((a, b) => a.Time.CompareTo(b.Time));
+            CallRecord.SortByTime(records);
             var ds = new TraceDataset
             {
                 Records = records,
