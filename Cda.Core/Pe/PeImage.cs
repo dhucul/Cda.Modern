@@ -104,6 +104,7 @@ namespace Cda.Core.Pe
         /// <summary>Read the complete PE headers while keeping section bodies on disk.</summary>
         public static PeImage FromFileHeaders(Stream file)
         {
+            ArgumentNullException.ThrowIfNull(file);
             long length = file.Length;
             file.Position = 0;
             Span<byte> dos = stackalloc byte[64];
@@ -226,9 +227,23 @@ namespace Cda.Core.Pe
             return offset >= 0 && offset <= int.MaxValue ? (int)offset : -1;
         }
 
-        private long MapRva(uint rva, long length)
+        private long MapRva(uint rva, long length) => MapRva(rva, length, out _);
+
+        private int Available(uint rva)
         {
-            if (_mapped) return rva < (ulong)length ? (long)rva : -1;
+            if (_headerOnlyFileLength.HasValue || rva == 0) return 0;
+            MapRva(rva, _data.LongLength, out long available);
+            return (int)available;
+        }
+
+        private long MapRva(uint rva, long length, out long available)
+        {
+            available = 0;
+            if (_mapped)
+            {
+                available = Math.Max(0L, Math.Min(length, SizeOfImage) - rva);
+                return available > 0 ? rva : -1;
+            }
 
             foreach (var s in _sections)
             {
@@ -239,12 +254,17 @@ namespace Cda.Core.Pe
                 ulong delta = (ulong)rva - s.VirtualAddress;
                 if (delta >= s.RawSize) return -1; // virtual zero-fill has no file backing
                 ulong raw = (ulong)s.RawPointer + delta;
-                return raw < (ulong)length ? (long)raw : -1;
+                if (raw >= (ulong)length) return -1;
+                available = (long)Math.Min((ulong)length - raw, s.RawSize - delta);
+                return (long)raw;
             }
             // Headers region (rva below first section) maps 1:1 in the file too.
             if (rva < SizeOfHeaders &&
                 rva < (ulong)length)
+            {
+                available = Math.Min(length, SizeOfHeaders) - rva;
                 return rva;
+            }
             return -1;
         }
 
@@ -344,7 +364,8 @@ namespace Cda.Core.Pe
             int o = RvaToOffset(rva);
             if (o < 0) return "";
             var sb = new StringBuilder();
-            for (int i = 0; i < max && o + i < _data.Length; i++)
+            int limit = Math.Min(max, Available(rva));
+            for (int i = 0; i < limit; i++)
             {
                 byte b = _data[o + i];
                 if (b == 0) break;
@@ -358,10 +379,10 @@ namespace Cda.Core.Pe
         {
             var result = new List<PeExport>();
             var (expRva, expSize) = _dirs[(int)DataDirectory.Export];
-            if (expRva == 0 || expSize == 0) return result;
+            if (expRva == 0 || expSize < 40) return result;
 
             int dir = RvaToOffset(expRva);
-            if (!HasRange(dir, 40)) return result;
+            if (Available(expRva) < 40) return result;
 
             uint ordinalBase = U32(dir + 16);
             uint numFunctions = U32(dir + 20);
@@ -374,7 +395,7 @@ namespace Cda.Core.Pe
             int namesOff = addrNames != 0 ? RvaToOffset(addrNames) : -1;
             int ordsOff = addrOrdinals != 0 ? RvaToOffset(addrOrdinals) : -1;
             if (funcsOff < 0) return result;
-            int maxFunctions = HasRange(funcsOff, 0) ? (_data.Length - funcsOff) / 4 : 0;
+            int maxFunctions = Available(addrFuncs) / 4;
             numFunctions = Math.Min(numFunctions, (uint)maxFunctions);
 
             // Map ordinal-index -> name (only some functions are named).
@@ -382,8 +403,8 @@ namespace Cda.Core.Pe
             if (namesOff >= 0 && ordsOff >= 0)
             {
                 int maxNames = Math.Min(
-                    HasRange(namesOff, 0) ? (_data.Length - namesOff) / 4 : 0,
-                    HasRange(ordsOff, 0) ? (_data.Length - ordsOff) / 2 : 0);
+                    Available(addrNames) / 4,
+                    Available(addrOrdinals) / 2);
                 numNames = Math.Min(numNames, (uint)maxNames);
                 for (int i = 0; i < (int)numNames; i++)
                 {
@@ -443,7 +464,7 @@ namespace Cda.Core.Pe
             var (resRva, resSize) = _dirs[(int)DataDirectory.Resource];
             if (resRva == 0 || resSize == 0) return null;
             int baseOff = RvaToOffset(resRva);
-            if (baseOff < 0 || !HasRange(baseOff, resSize)) return null;
+            if (baseOff < 0 || resSize > Available(resRva)) return null;
             int resEnd = checked(baseOff + (int)resSize);
 
             // Level 1: type (an integer id, e.g. RT_DIALOG). Level 2: the requested
@@ -456,13 +477,13 @@ namespace Cda.Core.Pe
             // Level 3: language — take the first entry, whose OffsetToData points at an
             // IMAGE_RESOURCE_DATA_ENTRY (leaf; high bit clear).
             int leaf = FirstResourceLeaf(baseOff, resEnd, nameDir);
-            if (!HasRange(leaf, 8) || leaf + 8 > resEnd) return null;
+            if (leaf < 0 || leaf > resEnd - 16) return null;
 
             uint dataRva = U32(leaf);        // an RVA, even in a file image
             uint size = U32(leaf + 4);
             if (size == 0 || size > 16u * 1024 * 1024) return null;
             int off = RvaToOffset(dataRva);
-            if (off < 0 || off + (long)size > _data.Length) return null;
+            if (off < 0 || size > Available(dataRva)) return null;
 
             var bytes = new byte[size];
             Array.Copy(_data, off, bytes, 0, (int)size);
@@ -550,12 +571,13 @@ namespace Cda.Core.Pe
 
             int descOff = RvaToOffset(impRva);
             if (descOff < 0) return result;
-            long importEnd = Math.Min(_data.LongLength, (long)descOff + impSize);
+            long importEnd = (long)descOff + Math.Min(impSize, (uint)Available(impRva));
 
             int ptr = Is64Bit ? 8 : 4;
             ulong ordinalFlag = Is64Bit ? 0x8000000000000000UL : 0x80000000UL;
 
-            for (long o64 = descOff; o64 <= importEnd - 20; o64 += 20)
+            const int MaxImportsTotal = 500_000;
+            for (long o64 = descOff; o64 <= importEnd - 20 && result.Count < MaxImportsTotal; o64 += 20)
             {
                 int o = (int)o64;
 
@@ -571,8 +593,7 @@ namespace Cda.Core.Pe
                 if (lookupOff < 0 || iatOff < 0) continue;
 
                 const int MaxThunksPerDescriptor = 65_536;
-                const int MaxImportsTotal = 500_000;
-                int maxThunks = Math.Min((_data.Length - lookupOff) / ptr, MaxThunksPerDescriptor);
+                int maxThunks = Math.Min(Math.Min(Available(lookupRva), Available(firstThunk)) / ptr, MaxThunksPerDescriptor);
                 for (int t = 0; t < maxThunks && result.Count < MaxImportsTotal; t++)
                 {
                     int thunkOff = lookupOff + t * ptr;
@@ -596,8 +617,8 @@ namespace Cda.Core.Pe
                         if (byNameValue > uint.MaxValue) continue;
                         uint byNameRva = (uint)byNameValue;
                         int byNameOff = RvaToOffset(byNameRva);
-                        if (HasRange(byNameOff, 2))
-                            imp.Name = ReadCString((uint)byNameRva + 2); // skip 2-byte Hint
+                        if (byNameOff < 0 || Available(byNameRva) < 3 || byNameRva > uint.MaxValue - 2) continue;
+                        imp.Name = ReadCString(byNameRva + 2); // skip 2-byte Hint
                     }
                     result.Add(imp);
                 }

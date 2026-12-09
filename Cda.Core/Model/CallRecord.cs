@@ -53,13 +53,20 @@ namespace Cda.Core.Model
         public bool IsReturn;
 
         /// <summary>True once this call's return has been observed and <see cref="ReturnValue"/> set.</summary>
-        public bool HasReturned;
+        public volatile bool HasReturned;
 
         /// <summary>The integer return value (RAX/EAX) once the call has returned.</summary>
         public ulong ReturnValue;
 
         /// <summary>A string/pointer dereference of the return value, if it resolved to one.</summary>
         public Dereference? ReturnDereference;
+
+        // Entry payload arrays are immutable after publication. Return fields can
+        // change on a later poll and must be copied as a unit.
+        public CallRecord Snapshot()
+        {
+            lock (this) return (CallRecord)MemberwiseClone();
+        }
 
         // Equal timestamps keep the input (capture or archive) sequence.
         public static void SortByTime(List<CallRecord> records)

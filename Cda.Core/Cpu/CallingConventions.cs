@@ -9,8 +9,8 @@ namespace Cda.Core.Cpu
     public enum StackCleanup
     {
         Unknown = 0,
-        ByCallee, // stdcall / x64: callee adjusts (ret n)
-        ByCaller, // cdecl: caller adjusts (add esp, n)
+        ByCallee, // stdcall: callee adjusts (ret n)
+        ByCaller, // cdecl / x64: caller adjusts (add esp, n)
     }
 
     public enum CallConvention

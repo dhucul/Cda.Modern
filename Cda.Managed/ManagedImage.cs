@@ -60,10 +60,8 @@ namespace Cda.Managed
         /// <summary>Open a managed assembly from disk for static browsing.</summary>
         public static ManagedImage Load(string path)
         {
-            // PrefetchEntireImage buffers the whole file in memory, so if anything after
-            // this throws the PEFile must be disposed or that buffer leaks (the caller
-            // swallows the throw and falls back to the native scan).
-            var peFile = new PEFile(path, PEStreamOptions.PrefetchEntireImage);
+            // The PE reader owns the file and fetches data as metadata or IL is requested.
+            var peFile = new PEFile(path, PEStreamOptions.Default);
             try
             {
                 string tfm = "";

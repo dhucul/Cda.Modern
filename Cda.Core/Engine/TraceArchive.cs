@@ -255,7 +255,8 @@ namespace Cda.Core.Engine
         private static Dereference ReadDereference(BinaryReader r, AllocationBudget budget)
         {
             int ai = r.ReadInt32();
-            byte kind = r.ReadByte();
+            var kind = (DereferenceKind)r.ReadByte();
+            CheckKind(kind);
             ulong ptr = r.ReadUInt64();
             int dataN = ReadCount(r, "dereference payload byte", MaxDereferenceBytes,
                 minimumBytesPerItem: 1);
@@ -264,7 +265,7 @@ namespace Cda.Core.Engine
             return new Dereference
             {
                 ArgumentIndex = ai,
-                Kind = (DereferenceKind)kind,
+                Kind = kind,
                 Pointer = ptr,
                 Data = data,
             };
@@ -332,7 +333,14 @@ namespace Cda.Core.Engine
         private static void ValidateDereference(Dereference d)
         {
             if (d == null) throw new InvalidDataException("A dereference entry is null.");
+            CheckKind(d.Kind);
             CheckCount(d.Data?.Length ?? 0, MaxDereferenceBytes, "dereference payload byte");
+        }
+
+        private static void CheckKind(DereferenceKind kind)
+        {
+            if (!Enum.IsDefined(kind))
+                throw new InvalidDataException($"Unknown dereference kind {(byte)kind}.");
         }
 
         private static void CheckString(string? value, string field)

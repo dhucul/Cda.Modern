@@ -804,9 +804,12 @@ namespace Cda.Core.Engine
                 {
                     if (_outstanding.TryGetValue(r.CorrelationId, out var call))
                     {
-                        call.HasReturned = true;
-                        call.ReturnValue = r.IntegerArgs.Length > 0 ? r.IntegerArgs[0] : 0;
-                        if (r.Dereferences.Length > 0) call.ReturnDereference = r.Dereferences[0];
+                        lock (call)
+                        {
+                            call.ReturnValue = r.IntegerArgs.Length > 0 ? r.IntegerArgs[0] : 0;
+                            if (r.Dereferences.Length > 0) call.ReturnDereference = r.Dereferences[0];
+                            call.HasReturned = true;
+                        }
                         _outstanding.Remove(r.CorrelationId);
                     }
                     continue; // return records are never shown as their own row

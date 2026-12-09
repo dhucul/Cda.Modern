@@ -104,9 +104,7 @@ namespace Cda.Core.Engine
                 if (start <= 0 || len <= 0 || start >= file.Length) continue;
                 len = Math.Min(len, file.Length - start);
 
-                byte[] code = new byte[len];
-                Array.Copy(file, start, code, 0, len);
-                AttributeRefsInCode(code, len, baseVa + sec.VirtualAddress, bitness,
+                AttributeRefsInCode(file, start, len, baseVa + sec.VirtualAddress, bitness,
                                     starts, ends, entries, strings, refSets);
             }
             return strings;
@@ -172,7 +170,7 @@ namespace Cda.Core.Engine
                 ForEachReadableChunk(memory, module.BaseAddress, moduleEnd, sec,
                     (data, read, chunkVa) =>
                     {
-                        AttributeRefsInCode(data, read, chunkVa, bitness, starts, ends, entries, strings, refSets);
+                        AttributeRefsInCode(data, 0, read, chunkVa, bitness, starts, ends, entries, strings, refSets);
                         return false; // never "capped" for the reference pass
                     });
             }
@@ -341,11 +339,11 @@ namespace Cda.Core.Engine
         // Decode code[0 .. codeLen) at base VA codeBase and attribute every absolute /
         // RIP-relative data reference that lands in a string to the enclosing function.
         private static void AttributeRefsInCode(
-            byte[] code, int codeLen, ulong codeBase, int bitness,
+            byte[] code, int offset, int codeLen, ulong codeBase, int bitness,
             ulong[] starts, ulong[] ends, ulong[] entries,
             List<ExtractedString> strings, HashSet<ulong>?[] refSets)
         {
-            var reader = new ByteArrayCodeReader(code, 0, codeLen);
+            var reader = new ByteArrayCodeReader(code, offset, codeLen);
             var decoder = Iced.Intel.Decoder.Create(bitness, reader, codeBase, DecoderOptions.None);
 
             while (reader.CanReadByte)

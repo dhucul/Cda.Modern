@@ -33,7 +33,7 @@ namespace Cda.Core.Cpu
         public ArgumentLayout GetDefaultArgumentLayout() => new()
         {
             Convention = CallConvention.Win64,
-            Cleanup = StackCleanup.ByCallee, // uniform: caller-allocated, no per-call cleanup variance
+            Cleanup = StackCleanup.ByCaller, // The caller owns the home space and stack arguments.
             RegisterArgs = new[] { "rcx", "rdx", "r8", "r9" },
             // At entry, [rsp] = return address; shadow space follows; first stack
             // arg is the 5th integer arg at [rsp + 8 + 32].

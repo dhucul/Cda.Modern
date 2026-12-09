@@ -90,6 +90,7 @@ namespace Cda.App
         private TraceDataset? _pendingStringScanDs;
         private int _stringScanGen; // bumps on every target change; invalidates an in-flight scan
         private int _targetGeneration; // invalidates stale target-opening continuations and debugger callbacks
+        private int _traceReadRequest;
         private int _targetBusyGeneration; // owns the wait cursor for one target-opening continuation
 
         // --- startup-trace crash watch --------------------------------------
@@ -530,28 +531,8 @@ namespace Cda.App
             };
             if (dlg.ShowDialog(this) != true) return;
 
-            // A file view is a different mode from live capture; stop capturing
-            // first so the poll timer doesn't fight the file's data.
-            StopDllCapture();
-            StopApiLaunch();
-            StopChildFollow();
-            if (!await StopCaptureQuietly()) return;
-            int targetGeneration = unchecked(++_targetGeneration);
-
-            // A static file view doesn't use the live session; release it so we
-            // don't hold the target's process handle open while browsing a file,
-            // and stop the hex view from reading a process we're about to drop.
-            _session?.Dispose();
-            _session = null;
-            SetManaged(null);
-            ResetTargetRecords();
-            Hex.SetSource(null);
-            Disasm.SetSource(null);
-            SetCallersTarget(0);
-            _offlineTrace = false;
-            _childView = false;
-            ClearStringsTab(); // armed below for a normal-size PE; stays empty for an oversized one
-
+            int request = ++_traceReadRequest;
+            int targetGeneration = _targetGeneration;
             string path = dlg.FileName;
             string name = Path.GetFileName(path);
 
@@ -561,99 +542,33 @@ namespace Cda.App
 
             StatusText.Text = $"Opening {name} ({FormatSize(length)})…";
 
-            // Very large module: don't read it all into a managed buffer (it can't
-            // fit in a 32-bit process, and is wasteful in a 64-bit one). Memory-map it
-            // so the hex view is browsable with pages loaded on demand, and still
-            // discover functions by streaming each executable section through a mapped
-            // view — never the whole file, and with no byte cap, so a big .text is
-            // covered end-to-end (bounded only by maxEdges). This is the same static
-            // discovery the normal path and "Launch & capture" run; only the byte source
-            // differs, so a large EXE populates the function list and graph instead of
-            // opening empty. The full-file Strings scan stays skipped (it would re-read
-            // the whole file); strings come from launch/attach.
-            if (length > MaxScanFileBytes)
-            {
-                try
-                {
-                    var pe = await Task.Run(() => ProbePeHeader(path));
-                    if (targetGeneration != _targetGeneration)
-                        return;
-                    RequireNativeDecoder(pe);
-                    bool is64 = pe.Is64Bit;
-
-                    // Discover on a worker, reading through a short-lived mapped source
-                    // owned entirely by this Task (disposed here). _fileMap is touched
-                    // only on the UI thread — as everywhere else in this class — so a
-                    // re-entrant Open/Attach that disposes _fileMap can't race this read.
-                    var (funcs, edges) = await Task.Run(() =>
-                    {
-                        var arch = CpuArchitectures.For(is64);
-                        var fs = new List<TracedFunction>();
-                        var es = new List<(ulong Site, ulong Target)>();
-                        using var scanSrc = new MappedFileMemorySource(path, is64);
-                        CallSiteScanner.ScanFileImage(scanSrc, pe, arch, fs, es, maxEdges: 20000);
-                        return (fs, es);
-                    });
-
-                    if (targetGeneration != _targetGeneration)
-                        return;
-
-                    var module = new ModuleInfo(name, pe.PreferredImageBase, pe.SizeOfImage, path,
-                        preferredBaseAddress: pe.PreferredImageBase);
-                    _currentPe = pe;
-                    _is64 = is64;
-                    _liveDataset = null;
-                    _selectedFunctionAddr = 0;
-                    _moduleMap = new ModuleMap(new[] { module });
-
-                    var ds = new TraceDataset { TimeStart = 0, TimeEnd = 1 };
-                    ds.Modules.Add(module);
-                    ds.Functions.AddRange(funcs);
-                    int en = Math.Max(1, edges.Count);
-                    for (int i = 0; i < edges.Count; i++)
-                        ds.Records.Add(new CallRecord((double)i / en, edges[i].Site, edges[i].Target));
-
-                    // The hex view's persistent map: created on the UI thread, after the
-                    // worker is done, as the normal path does.
-                    DisposeFileMap();
-                    _fileMap = new MappedFileMemorySource(path, is64);
-
-                    _model.Load(ds);
-                    GraphView.SetModel(_model);
-                    PlayBar.SetData(ds);
-                    FunctionList.LoadFromDataset(ds);
-                    Hex.SetSource(_fileMap, 0);
-                    Disasm.SetSource(_fileMap, 0);
-
-                    StatusText.Text =
-                        $"{name} · {FormatSize(length)} · {(is64 ? "PE32+ (x64)" : "PE32 (x86)")} · base 0x{pe.PreferredImageBase:X} · " +
-                        $"{ds.Functions.Count} functions (large file — hex memory-mapped; full read + strings skipped, launch/attach for strings)";
-                }
-                catch (Exception ex)
-                {
-                    if (targetGeneration == _targetGeneration)
-                        StatusText.Text = $"Couldn't open {name}: {ex.Message}";
-                }
-                return;
-            }
-
+            ManagedImage? pendingManaged = null;
+            MappedFileMemorySource? pendingMap = null;
             try
             {
                 // Parsing + a full static disassembly can take a moment on a large
                 // module, so do it off the UI thread — otherwise the window appears
                 // frozen and looks like nothing happened.
                 var r = await Task.Run(() => OpenModuleCore(path, name));
-                if (targetGeneration != _targetGeneration)
-                {
-                    r.Managed?.Dispose();
-                    return;
-                }
-
+                pendingManaged = r.Managed;
+                if (request != _traceReadRequest || targetGeneration != _targetGeneration || !IsLoaded) return;
+                pendingMap = new MappedFileMemorySource(path, r.Pe.Is64Bit);
+                if (!await StopCaptureQuietly() || request != _traceReadRequest || !IsLoaded) return;
+                targetGeneration = _targetGeneration;
+                _session?.Dispose();
+                _session = null;
+                ResetTargetRecords();
+                SetCallersTarget(0);
+                _offlineTrace = false;
+                _childView = false;
+                ClearStringsTab();
+                _selectedFunctionAddr = 0;
                 _currentPe = r.Pe;
                 _is64 = r.Pe.Is64Bit;
                 _moduleMap = new ModuleMap(new[] { r.Module });
 
-                SetManaged(r.Managed); // managed image → IL/C# view; native → clears any prior managed state
+                SetManaged(pendingManaged);
+                pendingManaged = null;
 
                 _liveDataset = null; // static file view, not a live session
                 _model.Load(r.Dataset);
@@ -663,33 +578,46 @@ namespace Cda.App
 
                 // Strings tab: arm a DEFERRED scan — re-read + scan the file only when
                 // the user opens the Strings tab, so opening a module stays quick.
-                string capturedPath = path;
-                var capturedDs = r.Dataset;
-                ArmStringScan(() =>
+                if (length <= MaxScanFileBytes)
                 {
-                    byte[] b = File.ReadAllBytes(capturedPath);
-                    var p = PeImage.FromFile(b);
-                    return StringScanner.Scan(b, p, capturedDs.Functions);
-                }, r.Dataset);
+                    var capturedDs = r.Dataset;
+                    ArmStringScan(() =>
+                    {
+                        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        if (stream.Length > MaxScanFileBytes)
+                            throw new IOException("The module has grown beyond the full-scan size limit.");
+                        byte[] bytes = new byte[stream.Length];
+                        stream.ReadExactly(bytes);
+                        return StringScanner.Scan(bytes, PeImage.FromFile(bytes), capturedDs.Functions);
+                    }, capturedDs);
+                }
 
                 // Hex reads through a memory-mapped view rather than a pinned copy,
                 // so the parse/scan buffer is released as soon as this returns and
                 // the file is never held on the managed heap.
                 DisposeFileMap();
-                _fileMap = new MappedFileMemorySource(path, r.Pe.Is64Bit);
+                _fileMap = pendingMap;
+                pendingMap = null;
                 Hex.SetSource(_fileMap, 0);
                 Disasm.SetSource(_fileMap, 0);
 
                 StatusText.Text = r.Managed != null
                     ? $"{name} · {FormatSize(length)} · managed (.NET) · {r.Dataset.Functions.Count} methods · " +
                       $"{r.Imports} resources · select a method for its IL + decompiled C#"
+                    : length > MaxScanFileBytes
+                    ? $"{name} · {FormatSize(length)} · {r.Dataset.Functions.Count} functions (streamed native scan)"
                     : $"{name} · {FormatSize(length)} · {(r.Pe.Is64Bit ? "PE32+ (x64)" : "PE32 (x86)")} · base 0x{r.Pe.PreferredImageBase:X} · " +
                       $"{r.Dataset.Functions.Count} functions ({r.ExportCount} exports) · {r.Imports} imports · {r.Pe.Sections.Count} sections";
             }
             catch (Exception ex)
             {
-                if (targetGeneration == _targetGeneration)
+                if (request == _traceReadRequest && targetGeneration == _targetGeneration)
                     StatusText.Text = $"Couldn't open {name}: {ex.Message}";
+            }
+            finally
+            {
+                pendingManaged?.Dispose();
+                pendingMap?.Dispose();
             }
         }
 
@@ -700,78 +628,66 @@ namespace Cda.App
         private static (PeImage Pe, ModuleInfo Module, TraceDataset Dataset, int ExportCount, int Imports, ManagedImage? Managed)
             OpenModuleCore(string path, string name)
         {
-            // Read once into a right-sized buffer (peak ~1x the file size, versus
-            // the ~2-3x of a growing MemoryStream that ToArray then copies again).
-            // Full sharing so a file currently mapped/in use by another process
-            // (a loaded DLL, a running EXE) can still be read. This buffer backs
-            // only the parse + static scan and is freed when we return; the hex
-            // view reads from a memory-mapped view instead, so nothing this large
-            // stays pinned on the managed heap.
-            byte[] bytes;
-            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
-                       FileShare.ReadWrite | FileShare.Delete))
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var navigation = PeImage.FromFileHeaders(stream);
+            var module = new ModuleInfo(name, navigation.PreferredImageBase, navigation.SizeOfImage,
+                path, preferredBaseAddress: navigation.PreferredImageBase);
+            if (navigation.IsManaged)
             {
-                long len = fs.Length;
-                bytes = new byte[len];
-                fs.ReadExactly(bytes);
-            }
-
-            var pe = PeImage.FromFile(bytes);
-            var module = new ModuleInfo(name, pe.PreferredImageBase, pe.SizeOfImage, path,
-                preferredBaseAddress: pe.PreferredImageBase);
-
-            // Managed (.NET) image: its executable sections are IL + metadata, not
-            // native code, so the Iced call-site scan would produce garbage functions.
-            // Enumerate its real methods instead and surface them by tagged synthetic
-            // address (the metadata token). Falls through to the native scan if the
-            // managed load fails (e.g. NativeAOT, which is an ordinary native PE).
-            if (pe.IsManaged)
-            {
-                ManagedImage? mi = null;
-                try { mi = ManagedImage.Load(path); } catch { mi = null; }
-                if (mi != null)
+                var mi = ManagedImage.Load(path);
+                try
                 {
-                    var mds = new TraceDataset { TimeStart = 0, TimeEnd = 1 };
-                    mds.Modules.Add(module);
-                    foreach (var m in mi.Methods)
-                        mds.Functions.Add(new TracedFunction(
-                            ManagedAddrTag | (uint)m.Token, pe.PreferredImageBase, m.FullName));
-                    return (pe, module, mds, mi.Methods.Count, mi.Resources.Count, mi);
+                    var methods = new TraceDataset { TimeStart = 0, TimeEnd = 1 };
+                    methods.Modules.Add(module);
+                    foreach (var method in mi.Methods)
+                        methods.Functions.Add(new TracedFunction(ManagedAddrTag | (uint)method.Token,
+                            navigation.PreferredImageBase, method.FullName));
+                    return (navigation, module, methods, mi.Methods.Count, mi.Resources.Count, mi);
                 }
+                catch { mi.Dispose(); throw; }
             }
 
-            // Discover functions two ways: the export table (named) and a static
-            // scan of the code sections for direct-call targets. An EXE typically
-            // exports nothing, so the scan is what populates the list for it.
-            RequireNativeDecoder(pe);
-            var arch = CpuArchitectures.For(pe.Is64Bit);
+            RequireNativeDecoder(navigation);
+            var arch = CpuArchitectures.For(navigation.Is64Bit);
             var discovered = new List<TracedFunction>();
             var edges = new List<(ulong Site, ulong Target)>();
-            CallSiteScanner.ScanFileImage(bytes, pe, arch, discovered, edges, maxEdges: 8000);
-
-            var byAddr = new Dictionary<ulong, TracedFunction>();
-            foreach (var f in discovered) byAddr[f.Address] = f;
-
-            int exportCount = 0;
-            foreach (var ex in pe.ReadExports())
+            int exportCount = 0, imports = 0;
+            if (stream.Length > MaxScanFileBytes)
             {
-                if (ex.IsForwarder) continue;
-                exportCount++;
-                ulong va = pe.RvaToVa(ex.Rva);
-                string exName = ex.Name ?? $"Ordinal_{ex.Ordinal}";
-                if (byAddr.TryGetValue(va, out var existing)) existing.Name = exName;
-                else byAddr[va] = new TracedFunction(va, pe.PreferredImageBase, exName);
+                using var source = new MappedFileMemorySource(path, navigation.Is64Bit);
+                CallSiteScanner.ScanFileImage(source, navigation, arch, discovered, edges, maxEdges: 20000);
+            }
+            else
+            {
+                stream.Position = 0;
+                var bytes = new byte[stream.Length];
+                stream.ReadExactly(bytes);
+                var pe = PeImage.FromFile(bytes);
+                CallSiteScanner.ScanFileImage(bytes, pe, arch, discovered, edges, maxEdges: 8000);
+                var byAddr = new Dictionary<ulong, TracedFunction>();
+                foreach (var f in discovered) byAddr[f.Address] = f;
+                foreach (var ex in pe.ReadExports())
+                {
+                    if (ex.IsForwarder) continue;
+                    exportCount++;
+                    ulong va = pe.RvaToVa(ex.Rva);
+                    if (!pe.IsExecutableRva(ex.Rva) || !pe.TryVaToFileOffset(va, out _)) continue;
+                    string label = ex.Name ?? $"Ordinal_{ex.Ordinal}";
+                    if (byAddr.TryGetValue(va, out var function)) function.Name = label;
+                    else byAddr[va] = new TracedFunction(va, pe.PreferredImageBase, label);
+                }
+                discovered = new List<TracedFunction>(byAddr.Values);
+                imports = pe.ReadImports().Count;
             }
 
             var ds = new TraceDataset { TimeStart = 0, TimeEnd = 1 };
             ds.Modules.Add(module);
-            ds.Functions.AddRange(byAddr.Values);
+            ds.Functions.AddRange(discovered);
             int en = Math.Max(1, edges.Count);
             for (int i = 0; i < edges.Count; i++)
                 ds.Records.Add(new CallRecord((double)i / en, edges[i].Site, edges[i].Target));
 
-            int imports = pe.ReadImports().Count;
-            return (pe, module, ds, exportCount, imports, (ManagedImage?)null);
+            return (navigation, module, ds, exportCount, imports, (ManagedImage?)null);
         }
 
         private static void RequireNativeDecoder(PeImage pe)
@@ -908,9 +824,10 @@ namespace Cda.App
             foreach (var m in SelectAppModules(session, data))
             {
                 var mfuncs = data.Functions.FindAll(f => m.Contains(f.Address)); // empty for an app DLL
-                try { all.AddRange(StringScanner.ScanModule(session.Process, m, mfuncs)); }
+                try { all.AddRange(StringScanner.ScanModule(session.Process, m, mfuncs,
+                    maxStrings: Math.Min(200000, 500000 - all.Count))); }
                 catch { /* a module we can't read is skipped */ }
-                if (all.Count > 500000) break; // safety cap across modules
+                if (all.Count >= 500000) break;
             }
             return all;
         }
@@ -6496,15 +6413,16 @@ namespace Cda.App
             var ds = new TraceDataset
             {
                 Modules = new List<ModuleInfo>(_liveDataset.Modules),
-                Functions = new List<TracedFunction>(_liveDataset.Functions),
-                Records = new List<CallRecord>(_captured),
+                Functions = _liveDataset.Functions.ConvertAll(f => new TracedFunction(
+                    f.Address, f.ModuleBase, f.Name, f.DisplayAddress) { CallCount = f.CallCount }),
+                Records = _captured.ConvertAll(record => record.Snapshot()),
             };
-            ds.TimeStart = ds.Records.Count > 0 ? ds.Records[0].Time : 0;
-            ds.TimeEnd = ds.Records.Count > 0 ? ds.Records[ds.Records.Count - 1].Time : 1;
+            ds.TimeStart = _offlineTrace ? _liveDataset.TimeStart : ds.Records.Count > 0 ? ds.Records[0].Time : 0;
+            ds.TimeEnd = _offlineTrace ? _liveDataset.TimeEnd : ds.Records.Count > 0 ? ds.Records[^1].Time : 1;
             return ds;
         }
 
-        private void OnSaveTrace(object sender, RoutedEventArgs e)
+        private async void OnSaveTrace(object sender, RoutedEventArgs e)
         {
             var ds = CurrentTraceDataset();
             if (ds == null || ds.Records.Count == 0)
@@ -6523,7 +6441,8 @@ namespace Cda.App
 
             try
             {
-                TraceArchive.Save(dlg.FileName, ds);
+                string path = dlg.FileName;
+                await Task.Run(() => TraceArchive.Save(path, ds));
                 StatusText.Text = $"Saved {ds.Records.Count} call(s) to {Path.GetFileName(dlg.FileName)}.";
             }
             catch (Exception ex)
@@ -6532,7 +6451,7 @@ namespace Cda.App
             }
         }
 
-        private void OnExportCsv(object sender, RoutedEventArgs e)
+        private async void OnExportCsv(object sender, RoutedEventArgs e)
         {
             var ds = CurrentTraceDataset();
             if (ds == null || ds.Records.Count == 0)
@@ -6551,7 +6470,8 @@ namespace Cda.App
 
             try
             {
-                TraceCsvExport.Export(dlg.FileName, ds);
+                string path = dlg.FileName;
+                await Task.Run(() => TraceCsvExport.Export(path, ds));
                 StatusText.Text = $"Exported {ds.Records.Count} call(s) to {Path.GetFileName(dlg.FileName)}.";
             }
             catch (Exception ex)
@@ -6570,10 +6490,14 @@ namespace Cda.App
             if (dlg.ShowDialog(this) != true) return;
 
             TraceDataset ds;
-            try { ds = TraceArchive.Load(dlg.FileName); }
+            int request = ++_traceReadRequest;
+            int target = _targetGeneration;
+            string path = dlg.FileName;
+            try { ds = await Task.Run(() => TraceArchive.Load(path)); }
             catch (Exception ex) { StatusText.Text = $"Couldn't open trace: {ex.Message}"; return; }
 
-            await ApplyLoadedTrace(ds, dlg.FileName);
+            if (request == _traceReadRequest && target == _targetGeneration && IsLoaded)
+                await ApplyLoadedTrace(ds, path);
         }
 
         // Make a loaded trace the active (offline-review) dataset, driving every view
@@ -6639,6 +6563,8 @@ namespace Cda.App
         {
             // Trace A is the current trace if there is one; otherwise let the user open a
             // saved trace as A, so two saved traces can be compared with no live session.
+            int request = ++_traceReadRequest;
+            int target = _targetGeneration;
             var a = CurrentTraceDataset();
             string labelA;
             if (a == null || a.Records.Count == 0)
@@ -6651,11 +6577,14 @@ namespace Cda.App
                 if (dlgA.ShowDialog(this) != true) return;
 
                 TraceDataset loadedA;
-                try { loadedA = TraceArchive.Load(dlgA.FileName); }
+                string pathA = dlgA.FileName;
+                try { loadedA = await Task.Run(() => TraceArchive.Load(pathA)); }
                 catch (Exception ex) { StatusText.Text = $"Couldn't open trace A: {ex.Message}"; return; }
 
+                if (request != _traceReadRequest || target != _targetGeneration || !IsLoaded) return;
                 await ApplyLoadedTrace(loadedA, dlgA.FileName); // make A the active offline trace
-                if (!ReferenceEquals(_liveDataset, loadedA)) return;
+                if (request != _traceReadRequest || !ReferenceEquals(_liveDataset, loadedA)) return;
+                target = _targetGeneration;
                 a = CurrentTraceDataset();
                 if (a == null || a.Records.Count == 0)
                 {
@@ -6677,13 +6606,16 @@ namespace Cda.App
             if (dlg.ShowDialog(this) != true) return;
 
             TraceDataset b;
-            try { b = TraceArchive.Load(dlg.FileName); }
+            string pathB = dlg.FileName;
+            try { b = await Task.Run(() => TraceArchive.Load(pathB)); }
             catch (Exception ex) { StatusText.Text = $"Couldn't open trace B: {ex.Message}"; return; }
 
             TraceComparisonResult result;
-            try { result = TraceComparison.Compare(a, b); }
+            if (request != _traceReadRequest || target != _targetGeneration || !IsLoaded) return;
+            try { result = await Task.Run(() => TraceComparison.Compare(a, b)); }
             catch (Exception ex) { StatusText.Text = "Compare failed: " + ex.Message; return; }
 
+            if (request != _traceReadRequest || target != _targetGeneration || !IsLoaded) return;
             string labelB = Path.GetFileName(dlg.FileName) + $"  ·  {b.Records.Count:N0} calls";
 
             // Replace any previous comparison before starting a new one.

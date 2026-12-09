@@ -440,6 +440,7 @@ namespace Cda.Core.Engine
             var tally = new Dictionary<string, EdgeAgg>();
             foreach (var r in ds.Records)
             {
+                if (r.IsReturn) continue;
                 ulong callerEntry = FloorEntry(entries, r.Source, map);
                 string callerKey = EndpointKey(map, byAddr, callerEntry, endpoints, canonical, isA);
                 string calleeKey = EndpointKey(map, byAddr, r.Destination, endpoints, canonical, isA);
@@ -692,6 +693,7 @@ namespace Cda.Core.Engine
             var d = new Dictionary<string, Dictionary<string, SiteAgg>>();
             foreach (var r in ds.Records)
             {
+                if (r.IsReturn) continue;
                 var derefs = r.Dereferences;
                 if (derefs == null || derefs.Length == 0) continue;
 
@@ -738,6 +740,7 @@ namespace Cda.Core.Engine
             var byRva = new Dictionary<string, Side>();
             foreach (var r in ds.Records)
             {
+                if (r.IsReturn) continue;
                 var id = Identify(map, byAddr, r.Destination);
                 if (!byRva.TryGetValue(id.rvaKey, out var side))
                 {

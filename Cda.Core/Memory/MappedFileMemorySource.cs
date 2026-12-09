@@ -115,11 +115,14 @@ namespace Cda.Core.Memory
         private void EnsureWindow(long offset)
         {
             if (offset >= _windowStart && offset < _windowStart + _windowLength) return;
-            _view.Dispose();
+            long length = Math.Min(_length - offset, WindowBytes);
+            var next = _map.CreateViewAccessor(offset, length, MemoryMappedFileAccess.Read);
+            var previous = _view;
+            _view = next;
+            _viewOffset = next.PointerOffset;
             _windowStart = offset;
-            _windowLength = Math.Min(_length - _windowStart, WindowBytes);
-            _view = _map.CreateViewAccessor(_windowStart, _windowLength, MemoryMappedFileAccess.Read);
-            _viewOffset = _view.PointerOffset;
+            _windowLength = length;
+            previous.Dispose();
         }
 
         public void Dispose()

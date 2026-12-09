@@ -172,6 +172,7 @@ namespace Cda.Core.Cpu
         private static bool EndsFunction(in Instruction instr) =>
             instr.FlowControl == FlowControl.Return ||
             instr.FlowControl == FlowControl.UnconditionalBranch ||
+            instr.FlowControl == FlowControl.IndirectBranch ||
             instr.Code == Code.Int3;
 
         /// <summary>Decode a run of instructions for relocation by the block encoder.</summary>

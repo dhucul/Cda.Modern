@@ -72,9 +72,11 @@ namespace Cda.Core.Engine
             var sbStr = new StringBuilder();
             var fields = new string[Header.Length];
 
+            int row = 0;
             for (int i = 0; i < ds.Records.Count; i++)
             {
                 var r = ds.Records[i];
+                if (r.IsReturn) continue;
 
                 sbArgs.Clear();
                 var args = r.IntegerArgs;
@@ -96,7 +98,7 @@ namespace Cda.Core.Engine
                         sbStr.Append("arg").Append(d.ArgumentIndex).Append("=\"").Append(s).Append('"');
                     }
 
-                fields[0] = (i + 1).ToString(CultureInfo.InvariantCulture);
+                fields[0] = (++row).ToString(CultureInfo.InvariantCulture);
                 fields[1] = r.Time.ToString("0.000000", CultureInfo.InvariantCulture);
                 fields[2] = "0x" + r.Source.ToString("X");
                 fields[3] = map.Describe(r.Source);
